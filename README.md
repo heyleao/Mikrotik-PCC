@@ -143,6 +143,17 @@ necessário e bloqueia o resto.
   bancos usam CDN e muitos subdomínios, e o FQDN não pega tudo; inclua blocos
   de IP quando precisar. A regra de mangle `PCC destinos fixos via <link>` pode
   ser ligada/desligada no roteador (`"ativo": false` gera desligada).
+- **Anti-vazamento** (`anti_vazamento: true`, padrão): descarta pacotes com
+  origem privada/CGNAT saindo pela WAN em conexões que não passaram por
+  srcnat. **Por que existe:** se o src-nat estiver desativado ou o masquerade
+  tiver sido removido ou ficado fora de ordem, o tráfego sairia com o IP
+  privado da LAN e exporia o endereçamento interno. Os blackholes não cobrem
+  isso, porque agem pelo destino (que é público). Como o srcnat só é decidido
+  no postrouting, depois do forward, a regra olha conexões já estabelecidas e
+  fica antes do accept de estabelecidas; no pior caso só o primeiro pacote
+  escapa. Respostas de portas encaminhadas (dstnat) e tráfego para túnel IPsec
+  ficam de fora. O masquerade de reserva continua: um evita o vazamento, o
+  outro descarta se mesmo assim acontecer.
 - Sem FastTrack, porque ele pula o mangle e quebra o PCC.
 
 ## Perfil leve e uso de CPU

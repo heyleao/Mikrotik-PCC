@@ -253,6 +253,7 @@ FIREWALL_PADRAO = {
     "icmp_limite_raw": "50,100:packet",  # teto de ICMP da WAN antes do conntrack
     "lan_para_lan": True,            # libera tráfego entre VLANs/redes da LAN
     "blackholes": True,              # blackhole distance=254 para redes não roteáveis
+    "anti_vazamento": True,          # descarta IP privado saindo pela WAN sem NAT
     "portas_router": [],             # [{"proto": "udp", "porta": "51820", "comentario": "WireGuard", "origem": "lista"}]
     "dstnat_ativo": False,           # True para gerar os encaminhamentos abaixo
     "encaminhamentos": [],
@@ -996,6 +997,30 @@ def _firewall(cfg: Config) -> list[str]:
 
     add("# --- FORWARD: o firewall do tráfego que passa pelo roteador ---")
     add("# Sem FastTrack: ele pula o mangle e quebraria o PCC.")
+    if fw.get("anti_vazamento", True):
+        add("# Anti-vazamento: se nenhuma regra de srcnat pegou a conexão (src-nat")
+        add("# desativado, masquerade removido, ordem errada), os pacotes sairiam pela")
+        add("# WAN com a origem privada da LAN (192.168.x), expondo o endereçamento")
+        add("# interno. O blackhole não cobre isso porque age pelo DESTINO, que é público.")
+        add("# O srcnat só é decidido no postrouting, DEPOIS do forward: por isso a regra")
+        add("# olha conexões já estabelecidas (connection-nat-state já preenchido) e fica")
+        add("# antes do accept de estabelecidas. No pior caso só o 1º pacote escapa.")
+        add("# - respostas de portas encaminhadas (dstnat) não têm srcnat e são liberadas;")
+        add("# - tráfego para túnel IPsec (ipsec-policy=out,ipsec) não é NATeado e fica de fora;")
+        add("# - só origens privadas/CGNAT: bloco público roteado na LAN não é afetado.")
+        for rede in PRIVADOS:
+            add(f"/ip firewall address-list add list=PCC-PRIVADO address={rede}")
+        add(
+            f"/ip firewall filter add chain=forward action=accept out-interface-list={wan} "
+            f"connection-state=established,related connection-nat-state=dstnat "
+            f"comment={_q('PCC FWD anti-vazamento: respostas de dstnat')}"
+        )
+        add(
+            f"/ip firewall filter add chain=forward action=drop out-interface-list={wan} "
+            f"connection-state=established,related connection-nat-state=!srcnat "
+            f"src-address-list=PCC-PRIVADO ipsec-policy=out,none "
+            f"comment={_q('PCC FWD anti-vazamento: privado sem NAT')}"
+        )
     add("/ip firewall filter add chain=forward action=accept connection-state=established,related,untracked comment=\"PCC FWD estabelecidas\"")
     add("/ip firewall filter add chain=forward action=drop connection-state=invalid comment=\"PCC FWD inválidas\"")
     out.extend(icmp_fwd)
