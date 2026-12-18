@@ -192,6 +192,14 @@ class Link:
         )
 
 
+# Perfil leve: menos buckets (só pesam em conexão nova), Netwatch a cada 30s
+# e RAW sem as regras de porta 0.
+PERFIS = {
+    "completo": {"max_buckets": 32, "tolerancia": 1.0},
+    "leve": {"max_buckets": 16, "tolerancia": 2.0},
+}
+
+
 @dataclass
 class Config:
     links: list[Link]
@@ -205,21 +213,25 @@ class Config:
     snat_automatico: bool = True # src-nat atualizado por script em PPPoE/DHCP
     failover: bool = True
     firewall: dict | None = None # None = não gera firewall
+    perfil: str = "completo"     # completo | leve (caixas pequenas: hEX, hAP)
 
     @classmethod
     def from_dict(cls, d: dict) -> "Config":
+        perfil = str(d.get("perfil", "completo")).lower()
+        padrao = PERFIS.get(perfil, PERFIS["completo"])
         return cls(
             links=[Link.from_dict(x) for x in d["links"]],
             lan_list=d.get("lan_list", "LAN"),
             redes_locais=list(d.get("redes_locais", [])),
             classificador=d.get("classificador", "both-addresses"),
-            max_buckets=int(d.get("max_buckets", 32)),
-            tolerancia=float(d.get("tolerancia", 1.0)),
+            max_buckets=int(d.get("max_buckets", padrao["max_buckets"])),
+            tolerancia=float(d.get("tolerancia", padrao["tolerancia"])),
             nat=_modo_nat(d.get("nat", "lista")),
             lista_wan=d.get("lista_wan", "WAN"),
             snat_automatico=bool(d.get("snat_automatico", True)),
             failover=bool(d.get("failover", True)),
             firewall=_firewall_cfg(d.get("firewall")),
+            perfil=perfil,
         )
 
 
@@ -238,7 +250,14 @@ FIREWALL_PADRAO = {
     "lan_para_lan": True,            # libera tráfego entre VLANs/redes da LAN
     "blackholes": True,              # blackhole distance=254 para redes não roteáveis
     "portas_router": [],             # [{"proto": "udp", "porta": "51820", "comentario": "WireGuard", "origem": "lista"}]
-    "encaminhamentos": [],           # [{"proto": "tcp", "porta": "8080", "para": "192.168.10.5", "para_porta": "80", "link": "LINK1"}]
+    "encaminhamentos": [],
+    # Sites que validam o IP de origem (bancos, gov): saem sempre por um link.
+    # A lista é um ponto de partida: revise e complete com os seus.
+    "destinos_fixos": {
+        "ativo": True,
+        "link": "",                  # vazio = primeiro link ativo
+        "lista": None,               # None = lista padrão de bancos abaixo
+    },           # [{"proto": "tcp", "porta": "8080", "para": "192.168.10.5", "para_porta": "80", "link": "LINK1"}]
 }
 
 
@@ -246,8 +265,13 @@ def _firewall_cfg(v):
     if not v:
         return None
     cfg = dict(FIREWALL_PADRAO)
+    cfg["destinos_fixos"] = dict(FIREWALL_PADRAO["destinos_fixos"])
     if isinstance(v, dict):
-        cfg.update(v)
+        for k, val in v.items():
+            if k == "destinos_fixos" and isinstance(val, dict):
+                cfg[k].update(val)
+            else:
+                cfg[k] = val
     return cfg
 
 
@@ -309,6 +333,11 @@ def validar(cfg: Config) -> list[str]:
                 erros.append(f"firewall: encaminhamento sem IP de destino válido: {r}")
             if r.get("link") and r["link"] not in nomes_links:
                 erros.append(f"firewall: encaminhamento para link inexistente: {r['link']}")
+    fixo = _destinos_fixos(cfg) if cfg.firewall and any(l.ativo for l in cfg.links) else None
+    if fixo and fixo["link"] not in {l.nome for l in cfg.links}:
+        erros.append(f"destinos_fixos: link inexistente: {fixo['link']}")
+    if cfg.perfil not in ("completo", "leve"):
+        erros.append(f"perfil '{cfg.perfil}' inválido (completo ou leve)")
     if cfg.classificador not in PCC_CLASSIFIERS:
         erros.append(f"classificador inválido: {cfg.classificador}")
     if not any(l.ativo for l in cfg.links):
@@ -385,6 +414,16 @@ def gerar_script(cfg: Config) -> str:
         add(f"/routing table add disabled=no fib name={l.tabela}")
     add("")
 
+    if True:  # usada no mangle, NAT e firewall
+        add(f"# --- Interface list {cfg.lista_wan} ---")
+        add(_se_nao_existe(f"/interface list find name={cfg.lista_wan}",
+                           f"/interface list add name={cfg.lista_wan}"))
+        for l in cfg.links:
+            add(_se_nao_existe(
+                f"/interface list member find list={cfg.lista_wan} interface={l.iface}",
+                f"/interface list member add list={cfg.lista_wan} interface={l.iface}"))
+        add("")
+
     excluir = _redes_fora_do_pcc(cfg)
     if excluir:
         add("# --- Redes locais/não roteáveis (não entram no balanceamento) ---")
@@ -392,27 +431,48 @@ def gerar_script(cfg: Config) -> str:
             add(f"/ip firewall address-list add list=PCC-LOCAL address={rede} comment={_q(coment)}")
         add("")
 
-    add("# --- Mangle: simetria. Conexão que entra por uma WAN sai pela mesma WAN ---")
-    add("# Vem antes do PCC; o PCC só marca conexões sem marca (connection-mark=no-mark).")
+    wan, lan = cfg.lista_wan, cfg.lan_list
+    local = " dst-address-list=!PCC-LOCAL" if excluir else ""
+    add("# --- Mangle ---")
+    add("# Só conexões NOVAS e sem marca entram nas chains pcc-wan/pcc-lan. Um pacote")
+    add("# de conexão já estabelecida passa só pelos 2 jumps e pelas regras de rota,")
+    add("# não pelos buckets: é isso que mantém a CPU baixa.")
+    add(
+        f"/ip firewall mangle add chain=prerouting action=jump jump-target=pcc-wan "
+        f"in-interface-list={wan} connection-state=new connection-mark=no-mark "
+        f"comment={_q('PCC novas da WAN')}"
+    )
+    add(
+        f"/ip firewall mangle add chain=prerouting action=jump jump-target=pcc-lan "
+        f"in-interface-list={lan} connection-state=new connection-mark=no-mark "
+        f"dst-address-type=!local{local} comment={_q('PCC novas da LAN')}"
+    )
+    add("# Simetria: conexão que entra por uma WAN sai pela mesma WAN.")
     for l in cfg.links:
         dis = "no" if l.ativo else "yes"
         add(
-            f"/ip firewall mangle add chain=prerouting action=mark-connection "
-            f"in-interface={l.iface} connection-state=new connection-mark=no-mark "
-            f"new-connection-mark={l.conn} passthrough=yes disabled={dis} "
-            f"comment={_q('PCC entrada ' + l.nome)}"
+            f"/ip firewall mangle add chain=pcc-wan action=mark-connection "
+            f"in-interface={l.iface} new-connection-mark={l.conn} passthrough=yes "
+            f"disabled={dis} comment={_q('PCC entrada ' + l.nome)}"
         )
-    add("")
-
-    add(f"# --- Mangle: PCC da LAN ({total} buckets, classificador {cfg.classificador}) ---")
-    local = " dst-address-list=!PCC-LOCAL" if excluir else ""
+    fixo = _destinos_fixos(cfg)
+    if fixo:
+        alvo = next(l for l in cfg.links if l.nome == fixo["link"])
+        add("# Destinos fixos (bancos etc.): sempre pelo mesmo link, fora do PCC.")
+        add("# Ligue/desligue esta regra; revise e complete a address-list PCC-FIXO.")
+        add(
+            f"/ip firewall mangle add chain=pcc-lan action=mark-connection "
+            f"dst-address-list=PCC-FIXO new-connection-mark={alvo.conn} passthrough=yes "
+            f"disabled={'no' if fixo.get('ativo', True) else 'yes'} "
+            f"comment={_q('PCC destinos fixos via ' + alvo.nome)}"
+        )
+    add(f"# PCC: {total} buckets, classificador {cfg.classificador}.")
     offset = 0
     for l in ativos:
         for b in range(l.buckets):
             add(
-                f"/ip firewall mangle add chain=prerouting action=mark-connection "
-                f"in-interface-list={cfg.lan_list} connection-state=new "
-                f"connection-mark=no-mark dst-address-type=!local{local} "
+                f"/ip firewall mangle add chain=pcc-lan action=mark-connection "
+                f"connection-mark=no-mark "
                 f"per-connection-classifier={cfg.classificador}:{total}/{offset} "
                 f"new-connection-mark={l.conn} passthrough=yes "
                 f"comment={_q(f'PCC {l.nome} bucket {b + 1}/{l.buckets}')}"
@@ -437,17 +497,6 @@ def gerar_script(cfg: Config) -> str:
             f"disabled={dis} comment={_q('PCC rota router ' + l.nome)}"
         )
     add("")
-
-    precisa_lista_wan = cfg.nat == "lista" or cfg.firewall
-    if precisa_lista_wan:
-        add(f"# --- Interface list {cfg.lista_wan} ---")
-        add(_se_nao_existe(f"/interface list find name={cfg.lista_wan}",
-                           f"/interface list add name={cfg.lista_wan}"))
-        for l in cfg.links:
-            add(_se_nao_existe(
-                f"/interface list member find list={cfg.lista_wan} interface={l.iface}",
-                f"/interface list member add list={cfg.lista_wan} interface={l.iface}"))
-        add("")
 
     if cfg.nat != "nenhum":
         add("# --- NAT ---")
@@ -534,7 +583,7 @@ def gerar_script(cfg: Config) -> str:
             up = f'/ip route set [find comment="{l.nome}"] disabled=no'
             down = f'/ip route set [find comment="{l.nome}"] disabled=yes'
             add(
-                f"/tool netwatch add type=simple host={l.ip_teste} interval=10s "
+                f"/tool netwatch add type=simple host={l.ip_teste} interval={'30s' if cfg.perfil == 'leve' else '10s'} "
                 f"timeout=1s disabled={dis} name={_q('TESTE ' + l.nome)} "
                 f"up-script={_q(up)} down-script={_q(down)}"
             )
@@ -543,7 +592,32 @@ def gerar_script(cfg: Config) -> str:
     out.extend(_scripts_dinamicos(cfg))
     if cfg.firewall:
         out.extend(_firewall(cfg))
-    return "\n".join(out) + "\n"
+    return "\n".join(_compactar(out)) + "\n"
+
+
+def _compactar(linhas: list[str]) -> list[str]:
+    """Agrupa comandos seguidos do mesmo menu:
+    '/ip route add a' + '/ip route add b' -> '/ip route' + 'add a' + 'add b'."""
+    out, menu_atual = [], None
+    for linha in linhas:
+        if linha.startswith("/"):
+            partes = linha.split(" ")
+            for i, p in enumerate(partes):
+                if p in ("add", "set") and all("=" not in x and "[" not in x for x in partes[:i]):
+                    menu, cmd = " ".join(partes[:i]), " ".join(partes[i:])
+                    if menu != menu_atual:
+                        out.append(menu)
+                        menu_atual = menu
+                    out.append(cmd)
+                    break
+            else:
+                out.append(linha)
+                menu_atual = None
+        else:
+            if linha.startswith(":"):
+                menu_atual = None
+            out.append(linha)
+    return out
 
 
 def _usa_blackholes(cfg: Config) -> bool:
@@ -622,6 +696,31 @@ def _scripts_dinamicos(cfg: Config) -> list[str]:
     return out
 
 
+BANCOS_BR = [
+    "www.itau.com.br", "internetpf.itau.com.br", "www.bb.com.br",
+    "autoatendimento.bb.com.br", "www2.bancobrasil.com.br", "www.bradesco.com.br",
+    "banco.bradesco", "www.santander.com.br", "www.caixa.gov.br",
+    "internetbanking.caixa.gov.br", "www.nubank.com.br", "app.nubank.com.br",
+    "www.bancointer.com.br", "www.sicredi.com.br", "www.sicoob.com.br",
+    "www.c6bank.com.br", "www.btgpactual.com", "www.bancopan.com.br",
+    "www.mercadopago.com.br", "www.picpay.com", "sso.acesso.gov.br",
+]
+
+
+def _destinos_fixos(cfg: "Config") -> dict | None:
+    if not cfg.firewall:
+        return None
+    d = cfg.firewall.get("destinos_fixos")
+    if not d:
+        return None
+    d = dict(d)
+    if not d.get("link"):
+        d["link"] = next(l.nome for l in cfg.links if l.ativo)
+    if d.get("lista") is None:
+        d["lista"] = list(BANCOS_BR)
+    return d
+
+
 BOGONS = [
     "0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "192.0.0.0/24", "192.0.2.0/24",
     "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
@@ -653,6 +752,7 @@ def _firewall(cfg: Config) -> list[str]:
     wan, lan = cfg.lista_wan, cfg.lan_list
     out: list[str] = []
     add = out.append
+    leve = cfg.perfil == "leve"
     nomes = {l.nome: l for l in cfg.links}
 
     add("# ======================================================================")
@@ -669,6 +769,13 @@ def _firewall(cfg: Config) -> list[str]:
     if fw.get("bloquear_privados_wan"):
         for rede in PRIVADOS:
             add(f"/ip firewall address-list add list=PCC-BOGONS address={rede} comment=privado")
+    fixo = _destinos_fixos(cfg)
+    if fixo and fixo["lista"]:
+        add("# Destinos fixos: o RouterOS resolve os domínios e mantém os IPs. Bancos")
+        add("# usam CDN e vários subdomínios: REVISE e COMPLETE esta lista (domínio")
+        add("# ou bloco de IP). A regra de mangle 'PCC destinos fixos' liga/desliga.")
+        for dest in fixo["lista"]:
+            add(f"/ip firewall address-list add list=PCC-FIXO address={dest}")
     lista = fw.get("lista_bloqueio")
     if lista:
         add(
@@ -679,14 +786,15 @@ def _firewall(cfg: Config) -> list[str]:
         f"/ip firewall raw add chain=prerouting action=drop in-interface-list={wan} "
         f"src-address-list=PCC-BOGONS comment={_q('PCC RAW bogons da WAN')}"
     )
-    add(
-        f"/ip firewall raw add chain=prerouting action=drop protocol=tcp port=0 "
-        f"comment={_q('PCC RAW TCP porta 0')}"
-    )
-    add(
-        f"/ip firewall raw add chain=prerouting action=drop protocol=udp port=0 "
-        f"comment={_q('PCC RAW UDP porta 0')}"
-    )
+    if not leve:
+        add(
+            f"/ip firewall raw add chain=prerouting action=drop protocol=tcp port=0 "
+            f"comment={_q('PCC RAW TCP porta 0')}"
+        )
+        add(
+            f"/ip firewall raw add chain=prerouting action=drop protocol=udp port=0 "
+            f"comment={_q('PCC RAW UDP porta 0')}"
+        )
     add("")
 
     if fw.get("blackholes", True):
@@ -824,6 +932,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--tolerancia", type=float, help="erro aceitável por link, em pontos percentuais (padrão 1.0)")
     p.add_argument("--classificador", choices=PCC_CLASSIFIERS, help="classificador do PCC (padrão both-addresses)")
     p.add_argument("--nat", choices=("lista", "interface", "nenhum"), help="modo do NAT (padrão lista)")
+    p.add_argument("--perfil", choices=tuple(PERFIS), help="completo (padrão) ou leve, para caixas pequenas")
     p.add_argument("--firewall", action="store_true", help="gera o firewall padrão mesmo sem 'firewall' no JSON")
     a = p.parse_args(argv)
 
@@ -836,6 +945,12 @@ def main(argv: list[str] | None = None) -> int:
     else:
         cfg = interativo()
 
+    if a.perfil:
+        cfg.perfil = a.perfil
+        if not a.max_buckets:
+            cfg.max_buckets = PERFIS[a.perfil]["max_buckets"]
+        if a.tolerancia is None:
+            cfg.tolerancia = PERFIS[a.perfil]["tolerancia"]
     if a.max_buckets:
         cfg.max_buckets = a.max_buckets
     if a.tolerancia is not None:

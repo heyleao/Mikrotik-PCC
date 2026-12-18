@@ -1,4 +1,5 @@
 {
+  "perfil": "completo",
   "lan_list": "LAN",
   "lista_wan": "WAN",
   "redes_locais": [
@@ -6,8 +7,6 @@
     "10.0.0.0/8"
   ],
   "classificador": "both-addresses",
-  "max_buckets": 32,
-  "tolerancia": 1.0,
   "nat": "lista",
   "snat_automatico": true,
   "failover": true,
@@ -58,6 +57,11 @@
         "para_porta": "443",
         "comentario": "servidor web"
       }
-    ]
+    ],
+    "destinos_fixos": {
+      "ativo": true,
+      "link": "LINK1",
+      "lista": null
+    }
   }
 }

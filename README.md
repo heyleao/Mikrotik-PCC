@@ -109,7 +109,37 @@ necessário e bloqueia o resto.
   que ficar sem rota por erro de config é descartado em vez de vazar pela
   default. Essas redes também entram na `PCC-LOCAL`, então não são marcadas
   pelo PCC. Multicast (224.0.0.0/4) fica de fora para não afetar IGMP/PIM.
+- **Destinos fixos** (`destinos_fixos`): bancos e sites do governo que validam
+  o IP de origem saem sempre pelo mesmo `link` (vazio = primeiro link ativo),
+  com o failover da tabela como reserva. A address-list `PCC-FIXO` vem
+  pré-preenchida com os principais bancos do Brasil (`"lista": null` usa essa
+  lista; passe uma lista própria para trocar). **Revise e complete a lista**:
+  bancos usam CDN e muitos subdomínios, e o FQDN não pega tudo; inclua blocos
+  de IP quando precisar. A regra de mangle `PCC destinos fixos via <link>` pode
+  ser ligada/desligada no roteador (`"ativo": false` gera desligada).
 - Sem FastTrack, porque ele pula o mangle e quebra o PCC.
+
+## Perfil leve e uso de CPU
+
+O que pesa na CPU não é o tamanho do script, e sim quantas regras cada pacote
+atravessa. Por isso o mangle sempre usa chains de jump: só conexões **novas** e
+sem marca entram em `pcc-wan`/`pcc-lan`, onde ficam a simetria, os destinos
+fixos e os buckets. Um pacote de conexão já estabelecida passa só pelos 2 jumps
+e pelas regras de `mark-routing` (uma por link), não importa quantos buckets
+existam. No filter, `established,related` é sempre a primeira regra. O script
+também sai agrupado por menu (`/ip firewall mangle` + `add ...`), mais curto de
+ler.
+
+`--perfil leve` (ou `"perfil": "leve"`), para hEX/hAP:
+
+- até 16 buckets com tolerância de 2 p.p. (o completo usa 32 e 1 p.p.);
+- Netwatch a cada 30 s em vez de 10 s;
+- RAW sem as regras de porta 0.
+
+`max_buckets` e `tolerancia` informados no JSON ou na linha de comando têm
+prioridade sobre o perfil. O maior custo que sobra num hEX é rodar sem
+FastTrack, que o PCC exige; para medir, use `/tool profile` durante um teste de
+velocidade.
 
 Importe pela LAN e revise a ordem se o roteador já tiver regras (ex.: defconf):
 os comandos `add` entram no fim de cada chain.
