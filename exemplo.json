@@ -1,0 +1,14 @@
+{
+  "lan_list": "LAN",
+  "redes_locais": ["192.168.0.0/16", "10.0.0.0/8"],
+  "classificador": "both-addresses",
+  "max_buckets": 32,
+  "tolerancia": 1.0,
+  "nat": true,
+  "failover": true,
+  "links": [
+    {"nome": "LINK1", "iface": "ether2-COPEL", "gateway": "192.168.18.1", "ip_teste": "8.8.8.8", "velocidade": 700, "dist_main": 1},
+    {"nome": "LINK2", "iface": "pppoe-out1", "gateway": "", "ip_teste": "1.1.1.1", "velocidade": 600, "dist_main": 2},
+    {"nome": "LINK3", "iface": "ether4-LTE", "gateway": "192.168.8.1", "ip_teste": "9.9.9.9", "velocidade": 50, "dist_main": 3, "ativo": "yes"}
+  ]
+}
