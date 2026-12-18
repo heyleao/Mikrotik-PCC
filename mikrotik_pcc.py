@@ -316,6 +316,13 @@ def atribuir_testes(cfg: "Config") -> None:
 def validar(cfg: Config) -> list[str]:
     atribuir_testes(cfg)
     erros = []
+    if cfg.netwatch_root:
+        for l in cfg.links:
+            if not l.ip_teste and not getattr(l, "sem_teste", False):
+                erros.append(
+                    f"{l.nome}: acabaram os {len(ROOT_SERVERS)} root servers para o Netwatch; "
+                    "informe ip_teste ou use \"nenhum\""
+                )
     if not cfg.links:
         erros.append("nenhum link informado")
     nomes = [l.nome for l in cfg.links]
