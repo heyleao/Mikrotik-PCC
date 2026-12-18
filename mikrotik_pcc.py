@@ -488,7 +488,9 @@ def main(argv: list[str] | None = None) -> int:
         print("Erros na configuração:\n  - " + "\n  - ".join(erros), file=sys.stderr)
         return 1
 
-    print(resumo(cfg))
+    # Com '-o -' o script vai para a tela: o resumo vai para stderr para não
+    # sujar o .rsc (o script já traz o resumo comentado).
+    print(resumo(cfg), file=sys.stderr if a.output == "-" and not (a.calc or a.preview) else sys.stdout)
     if a.calc or a.preview:
         return 0
 
