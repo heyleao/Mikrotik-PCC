@@ -1,7 +1,10 @@
 {
   "lan_list": "LAN",
   "lista_wan": "WAN",
-  "redes_locais": ["192.168.0.0/16", "10.0.0.0/8"],
+  "redes_locais": [
+    "192.168.0.0/16",
+    "10.0.0.0/8"
+  ],
   "classificador": "both-addresses",
   "max_buckets": 32,
   "tolerancia": 1.0,
@@ -9,9 +12,31 @@
   "snat_automatico": true,
   "failover": true,
   "links": [
-    {"nome": "LINK1", "tipo": "estatico", "iface": "ether2-COPEL", "gateway": "192.168.18.1", "ip_teste": "8.8.8.8", "velocidade": 700, "dist_main": 1},
-    {"nome": "LINK2", "tipo": "pppoe", "iface": "pppoe-out1", "ip_teste": "1.1.1.1", "velocidade": 600, "dist_main": 2},
-    {"nome": "LINK3", "tipo": "dhcp", "iface": "ether4-LTE", "ip_teste": "9.9.9.9", "velocidade": 50, "dist_main": 3}
+    {
+      "nome": "LINK1",
+      "tipo": "estatico",
+      "iface": "ether2-COPEL",
+      "gateway": "192.168.18.1",
+      "ip_teste": "8.8.8.8",
+      "velocidade": 700,
+      "dist_main": 1
+    },
+    {
+      "nome": "LINK2",
+      "tipo": "pppoe",
+      "iface": "pppoe-out1",
+      "ip_teste": "1.1.1.1",
+      "velocidade": 600,
+      "dist_main": 2
+    },
+    {
+      "nome": "LINK3",
+      "tipo": "dhcp",
+      "iface": "ether4-LTE",
+      "ip_teste": "9.9.9.9",
+      "velocidade": 50,
+      "dist_main": 3
+    }
   ],
   "firewall": {
     "lista_bloqueio": "Scanner",
@@ -19,10 +44,20 @@
     "icmp": true,
     "lan_para_lan": true,
     "portas_router": [
-      {"proto": "udp", "porta": "51820", "comentario": "WireGuard"}
+      {
+        "proto": "udp",
+        "porta": "51820",
+        "comentario": "WireGuard"
+      }
     ],
     "encaminhamentos": [
-      {"proto": "tcp", "porta": "8443", "para": "192.168.10.50", "para_porta": "443", "link": "LINK1", "comentario": "servidor web"}
+      {
+        "proto": "tcp",
+        "porta": "4443",
+        "para": "192.168.10.50",
+        "para_porta": "443",
+        "comentario": "servidor web"
+      }
     ]
   }
 }

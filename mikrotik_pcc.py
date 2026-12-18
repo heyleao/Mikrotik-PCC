@@ -153,6 +153,16 @@ class Link:
         return self.gateway or self.iface
 
     @property
+    def conn(self) -> str:
+        """Marca de conexão do link."""
+        return f"{self.nome}_conn"
+
+    @property
+    def tabela(self) -> str:
+        """Tabela de roteamento = routing-mark do link (no v7 precisam ser iguais)."""
+        return f"to_{self.nome}"
+
+    @property
     def rota_pendente(self) -> bool:
         return self.tipo == "dhcp" and not self.gateway
 
@@ -372,7 +382,7 @@ def gerar_script(cfg: Config) -> str:
 
     add("# --- Tabelas de roteamento ---")
     for l in cfg.links:
-        add(f"/routing table add disabled=no fib name={l.nome}")
+        add(f"/routing table add disabled=no fib name={l.tabela}")
     add("")
 
     excluir = _redes_fora_do_pcc(cfg)
@@ -382,13 +392,14 @@ def gerar_script(cfg: Config) -> str:
             add(f"/ip firewall address-list add list=PCC-LOCAL address={rede} comment={_q(coment)}")
         add("")
 
-    add("# --- Mangle: conexões que entram por cada WAN voltam pela mesma WAN ---")
+    add("# --- Mangle: simetria. Conexão que entra por uma WAN sai pela mesma WAN ---")
+    add("# Vem antes do PCC; o PCC só marca conexões sem marca (connection-mark=no-mark).")
     for l in cfg.links:
         dis = "no" if l.ativo else "yes"
         add(
             f"/ip firewall mangle add chain=prerouting action=mark-connection "
             f"in-interface={l.iface} connection-state=new connection-mark=no-mark "
-            f"new-connection-mark={l.nome} passthrough=yes disabled={dis} "
+            f"new-connection-mark={l.conn} passthrough=yes disabled={dis} "
             f"comment={_q('PCC entrada ' + l.nome)}"
         )
     add("")
@@ -403,24 +414,26 @@ def gerar_script(cfg: Config) -> str:
                 f"in-interface-list={cfg.lan_list} connection-state=new "
                 f"connection-mark=no-mark dst-address-type=!local{local} "
                 f"per-connection-classifier={cfg.classificador}:{total}/{offset} "
-                f"new-connection-mark={l.nome} passthrough=yes "
+                f"new-connection-mark={l.conn} passthrough=yes "
                 f"comment={_q(f'PCC {l.nome} bucket {b + 1}/{l.buckets}')}"
             )
             offset += 1
     add("")
 
-    add("# --- Mangle: marcação de rota ---")
+    add("# --- Mangle: marcação de rota (LAN e o próprio roteador) ---")
+    add("# Fica depois do PCC para o 1º pacote de uma conexão nova da LAN já sair")
+    add("# pela tabela do link; vale também para as conexões marcadas na entrada.")
     for l in cfg.links:
         dis = "no" if l.ativo else "yes"
         add(
             f"/ip firewall mangle add chain=prerouting action=mark-routing "
-            f"in-interface-list={cfg.lan_list} connection-mark={l.nome} "
-            f"new-routing-mark={l.nome} passthrough=no disabled={dis} "
+            f"in-interface-list={cfg.lan_list} connection-mark={l.conn} "
+            f"new-routing-mark={l.tabela} passthrough=no disabled={dis} "
             f"comment={_q('PCC rota LAN ' + l.nome)}"
         )
         add(
             f"/ip firewall mangle add chain=output action=mark-routing "
-            f"connection-mark={l.nome} new-routing-mark={l.nome} passthrough=no "
+            f"connection-mark={l.conn} new-routing-mark={l.tabela} passthrough=no "
             f"disabled={dis} comment={_q('PCC rota router ' + l.nome)}"
         )
     add("")
@@ -473,7 +486,7 @@ def gerar_script(cfg: Config) -> str:
         dis = "no" if l.ativo and not l.rota_pendente else "yes"
         vrf = f" vrf-interface={l.vrf}" if l.vrf else ""
         add(
-            f"/ip route add dst-address=0.0.0.0/0 gateway={l.gw} routing-table={l.nome} "
+            f"/ip route add dst-address=0.0.0.0/0 gateway={l.gw} routing-table={l.tabela} "
             f"distance={l.dist_link}{l.check} disabled={dis} comment={l.nome}"
         )
         add(
@@ -494,7 +507,7 @@ def gerar_script(cfg: Config) -> str:
                 dis = "no" if o.ativo and not o.rota_pendente else "yes"
                 add(
                     f"/ip route add dst-address=0.0.0.0/0 gateway={o.gw} "
-                    f"routing-table={l.nome} distance={dist}{o.check} "
+                    f"routing-table={l.tabela} distance={dist}{o.check} "
                     f"disabled={dis} comment={o.nome}"
                 )
     add("")
@@ -713,10 +726,12 @@ def _firewall(cfg: Config) -> list[str]:
         add("# --- DSTNAT: encaminhamento de portas ---")
         for r in encaminhamentos:
             proto = str(r.get("proto", "tcp")).lower()
+            # Padrão: qualquer WAN; a simetria do mangle devolve pelo mesmo link.
             entrada = (
                 f"in-interface={nomes[r['link']].iface}" if r.get("link")
                 else f"in-interface-list={wan}"
             )
+            entrada += " dst-address-type=local"
             para_porta = f" to-ports={r['para_porta']}" if r.get("para_porta") else ""
             coment = r.get("comentario") or f"{proto}/{r['porta']} para {r['para']}"
             add(

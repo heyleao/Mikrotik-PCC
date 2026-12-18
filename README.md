@@ -116,7 +116,7 @@ os comandos `add` entram no fim de cada chain.
 
 ## O que o script gera
 
-- `/routing table` por link.
+- `/routing table` por link (`to_<link>`, que também é o routing-mark; a marca de conexão é `<link>_conn`).
 - Mangle: conexões que **entram** por uma WAN voltam por ela; PCC da LAN só
   para conexões sem marca; `mark-routing` para LAN e para o próprio roteador,
   para **todos** os links (antes havia regras fixas só para LINK1/LINK2).
