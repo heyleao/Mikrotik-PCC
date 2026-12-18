@@ -214,6 +214,7 @@ class Config:
     failover: bool = True
     firewall: dict | None = None # None = não gera firewall
     perfil: str = "completo"     # completo | leve (caixas pequenas: hEX, hAP)
+    netwatch_root: bool = True   # ip_teste vazio = um root server por link
 
     @classmethod
     def from_dict(cls, d: dict) -> "Config":
@@ -232,6 +233,7 @@ class Config:
             failover=bool(d.get("failover", True)),
             firewall=_firewall_cfg(d.get("firewall")),
             perfil=perfil,
+            netwatch_root=bool(d.get("netwatch_root", True)),
         )
 
 
@@ -278,7 +280,41 @@ def _firewall_cfg(v):
     return cfg
 
 
+# Root servers (IPv4, IANA). Anycast, operados por 12 organizações e sem
+# dependência de um provedor de DNS público: bons alvos para o Netwatch.
+ROOT_SERVERS = [
+    ("198.41.0.4", "a.root-servers.net"),
+    ("170.247.170.2", "b.root-servers.net"),
+    ("192.33.4.12", "c.root-servers.net"),
+    ("199.7.91.13", "d.root-servers.net"),
+    ("192.203.230.10", "e.root-servers.net"),
+    ("192.5.5.241", "f.root-servers.net"),
+    ("192.112.36.4", "g.root-servers.net"),
+    ("198.97.190.53", "h.root-servers.net"),
+    ("192.36.148.17", "i.root-servers.net"),
+    ("192.58.128.30", "j.root-servers.net"),
+    ("193.0.14.129", "k.root-servers.net"),
+    ("199.7.83.42", "l.root-servers.net"),
+    ("202.12.27.33", "m.root-servers.net"),
+]
+SEM_TESTE = ("nenhum", "none", "no", "-")
+
+
+def atribuir_testes(cfg: "Config") -> None:
+    """Link sem ip_teste recebe um root server diferente dos já usados.
+    ip_teste = "nenhum" desliga o Netwatch daquele link."""
+    usados = {l.ip_teste for l in cfg.links}
+    livres = [ip for ip, _ in ROOT_SERVERS if ip not in usados]
+    for l in cfg.links:
+        if l.ip_teste.lower() in SEM_TESTE:
+            l.ip_teste = ""
+            l.sem_teste = True
+        elif not l.ip_teste and not getattr(l, "sem_teste", False) and cfg.netwatch_root and livres:
+            l.ip_teste = livres.pop(0)
+
+
 def validar(cfg: Config) -> list[str]:
+    atribuir_testes(cfg)
     erros = []
     if not cfg.links:
         erros.append("nenhum link informado")
@@ -564,6 +600,7 @@ def gerar_script(cfg: Config) -> str:
                 )
     add("")
 
+    nomes_root = dict(ROOT_SERVERS)
     testados = [l for l in cfg.links if l.ip_teste]
     if testados:
         add("# --- Netwatch ---")
@@ -571,6 +608,8 @@ def gerar_script(cfg: Config) -> str:
         add("# só sai pelo link testado; o blackhole impede que o teste 'vaze'")
         add("# por outro link quando este cair.")
         for l in testados:
+            if l.ip_teste in nomes_root:
+                add(f"# {l.nome} testa {nomes_root[l.ip_teste]} ({l.ip_teste})")
             dis = "no" if l.ativo else "yes"
             dis_rota = "no" if l.ativo and not l.rota_pendente else "yes"
             add(
@@ -1002,7 +1041,7 @@ def interativo() -> Config:
         tipo_padrao = "pppoe" if "pppoe" in iface.lower() else "estatico"
         tipo = _pergunta("  Tipo (estatico/pppoe/dhcp)", tipo_padrao)
         gateway = _pergunta("  Gateway IP (vazio em PPPoE; em DHCP o script preenche)")
-        ip_teste = _pergunta("  IP de teste do Netwatch (um diferente por link, vazio = sem)")
+        ip_teste = _pergunta("  IP de teste do Netwatch (vazio = root server automático, 'nenhum' = sem)")
         ativo = _pergunta("  Ativo? (yes/no)", "yes")
         vel = _pergunta_num("  Velocidade em Mbps", "100")
         dist_main = _pergunta_num("  Distância na tabela main", str(i), int)

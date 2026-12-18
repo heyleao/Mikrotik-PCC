@@ -53,7 +53,7 @@ Veja [`exemplo.json`](exemplo.json). Campos por link:
 | `nome` | sim | nome da tabela/marca, sem espaços |
 | `iface` | sim | interface WAN (ex.: `ether2`, `pppoe-out1`) |
 | `gateway` | não | IP do gateway; vazio usa a própria interface (PPPoE/LTE) |
-| `ip_teste` | não | host do Netwatch, **um diferente por link** |
+| `ip_teste` | não | host do Netwatch, **um diferente por link**. Vazio = um root server automático; `"nenhum"` = sem Netwatch |
 | `velocidade` | sim | Mbps (aceita decimais) |
 | `ativo` | não | `true`/`"yes"` (padrão) |
 | `dist_link`, `dist_main` | não | distâncias na tabela do link e na main |
@@ -177,7 +177,12 @@ os comandos `add` entram no fim de cada chain.
 - Rota default em cada tabela e na main, e **failover**: cada tabela tem os
   outros links com distância maior, para o tráfego de um link caído não ser
   descartado.
-- Netwatch com rota /32 do IP de teste na **main** (que é a tabela usada pelo
+- Netwatch testando, por padrão, os **root servers** (a.root-servers.net
+  198.41.0.4, b 170.247.170.2, c 192.33.4.12 …), um diferente por link, em vez
+  de resolvedores públicos como 8.8.8.8 ou 1.1.1.1. São anycast, operados por
+  12 organizações diferentes e não dependem de um único provedor.
+  `"netwatch_root": false` desliga a atribuição automática.
+- Rota /32 do IP de teste na **main** (que é a tabela usada pelo
   Netwatch) e um blackhole de reserva, para o teste não sair por outro link.
   Ao cair, o Netwatch desativa todas as rotas com `comment=<nome do link>`.
 

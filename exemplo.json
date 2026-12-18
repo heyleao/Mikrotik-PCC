@@ -16,7 +16,6 @@
       "tipo": "estatico",
       "iface": "ether2-COPEL",
       "gateway": "192.168.18.1",
-      "ip_teste": "8.8.8.8",
       "velocidade": 700,
       "dist_main": 1
     },
@@ -24,7 +23,6 @@
       "nome": "LINK2",
       "tipo": "pppoe",
       "iface": "pppoe-out1",
-      "ip_teste": "1.1.1.1",
       "velocidade": 600,
       "dist_main": 2
     },
@@ -32,7 +30,6 @@
       "nome": "LINK3",
       "tipo": "dhcp",
       "iface": "ether4-LTE",
-      "ip_teste": "9.9.9.9",
       "velocidade": 50,
       "dist_main": 3
     }
