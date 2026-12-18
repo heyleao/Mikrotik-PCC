@@ -214,6 +214,7 @@ class Config:
     failover: bool = True
     firewall: dict | None = None # None = não gera firewall
     perfil: str = "completo"     # completo | leve (caixas pequenas: hEX, hAP)
+    netwatch_root: bool = True   # ip_teste vazio = um root server por link
 
     @classmethod
     def from_dict(cls, d: dict) -> "Config":
@@ -232,6 +233,7 @@ class Config:
             failover=bool(d.get("failover", True)),
             firewall=_firewall_cfg(d.get("firewall")),
             perfil=perfil,
+            netwatch_root=bool(d.get("netwatch_root", True)),
         )
 
 
@@ -251,6 +253,7 @@ FIREWALL_PADRAO = {
     "icmp_limite_raw": "50,100:packet",  # teto de ICMP da WAN antes do conntrack
     "lan_para_lan": True,            # libera tráfego entre VLANs/redes da LAN
     "blackholes": True,              # blackhole distance=254 para redes não roteáveis
+    "anti_vazamento": True,          # descarta IP privado saindo pela WAN sem NAT
     "portas_router": [],             # [{"proto": "udp", "porta": "51820", "comentario": "WireGuard", "origem": "lista"}]
     "dstnat_ativo": False,           # True para gerar os encaminhamentos abaixo
     "encaminhamentos": [],
@@ -278,8 +281,49 @@ def _firewall_cfg(v):
     return cfg
 
 
+# Root servers (IPv4, IANA). Anycast, operados por 12 organizações e sem
+# dependência de um provedor de DNS público: bons alvos para o Netwatch.
+ROOT_SERVERS = [
+    ("198.41.0.4", "a.root-servers.net"),
+    ("170.247.170.2", "b.root-servers.net"),
+    ("192.33.4.12", "c.root-servers.net"),
+    ("199.7.91.13", "d.root-servers.net"),
+    ("192.203.230.10", "e.root-servers.net"),
+    ("192.5.5.241", "f.root-servers.net"),
+    ("192.112.36.4", "g.root-servers.net"),
+    ("198.97.190.53", "h.root-servers.net"),
+    ("192.36.148.17", "i.root-servers.net"),
+    ("192.58.128.30", "j.root-servers.net"),
+    ("193.0.14.129", "k.root-servers.net"),
+    ("199.7.83.42", "l.root-servers.net"),
+    ("202.12.27.33", "m.root-servers.net"),
+]
+SEM_TESTE = ("nenhum", "none", "no", "-")
+
+
+def atribuir_testes(cfg: "Config") -> None:
+    """Link sem ip_teste recebe um root server diferente dos já usados.
+    ip_teste = "nenhum" desliga o Netwatch daquele link."""
+    usados = {l.ip_teste for l in cfg.links}
+    livres = [ip for ip, _ in ROOT_SERVERS if ip not in usados]
+    for l in cfg.links:
+        if l.ip_teste.lower() in SEM_TESTE:
+            l.ip_teste = ""
+            l.sem_teste = True
+        elif not l.ip_teste and not getattr(l, "sem_teste", False) and cfg.netwatch_root and livres:
+            l.ip_teste = livres.pop(0)
+
+
 def validar(cfg: Config) -> list[str]:
+    atribuir_testes(cfg)
     erros = []
+    if cfg.netwatch_root:
+        for l in cfg.links:
+            if not l.ip_teste and not getattr(l, "sem_teste", False):
+                erros.append(
+                    f"{l.nome}: acabaram os {len(ROOT_SERVERS)} root servers para o Netwatch; "
+                    "informe ip_teste ou use \"nenhum\""
+                )
     if not cfg.links:
         erros.append("nenhum link informado")
     nomes = [l.nome for l in cfg.links]
@@ -505,28 +549,30 @@ def gerar_script(cfg: Config) -> str:
         add("# --- NAT ---")
         add("# As regras de src-nat precisam ficar ACIMA de qualquer masquerade que já")
         add("# exista no roteador (ex.: a da defconf), senão nunca são usadas.")
+        add("# ipsec-policy=out,none: tráfego que vai para um túnel IPsec não é NATeado.")
+        add("# O masquerade fica como reserva caso o src-nat esteja desativado.")
         for l in cfg.links:
             dis = "no" if l.ativo else "yes"
             if l.ip_wan:
                 add(
-                    f"/ip firewall nat add chain=srcnat action=src-nat out-interface={l.iface} "
+                    f"/ip firewall nat add chain=srcnat action=src-nat ipsec-policy=out,none out-interface={l.iface} "
                     f"to-addresses={l.ip_wan} disabled={dis} comment={_q('PCC SNAT ' + l.nome)}"
                 )
             elif cfg.snat_automatico and l.tipo in ("pppoe", "dhcp"):
                 # Nasce desativada; o script do PPP/DHCP preenche o IP e ativa.
                 add(
-                    f"/ip firewall nat add chain=srcnat action=src-nat out-interface={l.iface} "
+                    f"/ip firewall nat add chain=srcnat action=src-nat ipsec-policy=out,none out-interface={l.iface} "
                     f"to-addresses=0.0.0.0 disabled=yes comment={_q('PCC SNAT ' + l.nome)}"
                 )
         if cfg.nat == "lista":
             add(
-                f"/ip firewall nat add chain=srcnat action=masquerade "
+                f"/ip firewall nat add chain=srcnat action=masquerade ipsec-policy=out,none "
                 f"out-interface-list={cfg.lista_wan} comment={_q('PCC NAT ' + cfg.lista_wan)}"
             )
         else:
             for l in cfg.links:
                 add(
-                    f"/ip firewall nat add chain=srcnat action=masquerade "
+                    f"/ip firewall nat add chain=srcnat action=masquerade ipsec-policy=out,none "
                     f"out-interface={l.iface} comment={_q('PCC NAT ' + l.nome)}"
                 )
         add("")
@@ -564,6 +610,7 @@ def gerar_script(cfg: Config) -> str:
                 )
     add("")
 
+    nomes_root = dict(ROOT_SERVERS)
     testados = [l for l in cfg.links if l.ip_teste]
     if testados:
         add("# --- Netwatch ---")
@@ -571,6 +618,8 @@ def gerar_script(cfg: Config) -> str:
         add("# só sai pelo link testado; o blackhole impede que o teste 'vaze'")
         add("# por outro link quando este cair.")
         for l in testados:
+            if l.ip_teste in nomes_root:
+                add(f"# {l.nome} testa {nomes_root[l.ip_teste]} ({l.ip_teste})")
             dis = "no" if l.ativo else "yes"
             dis_rota = "no" if l.ativo and not l.rota_pendente else "yes"
             add(
@@ -948,6 +997,30 @@ def _firewall(cfg: Config) -> list[str]:
 
     add("# --- FORWARD: o firewall do tráfego que passa pelo roteador ---")
     add("# Sem FastTrack: ele pula o mangle e quebraria o PCC.")
+    if fw.get("anti_vazamento", True):
+        add("# Anti-vazamento: se nenhuma regra de srcnat pegou a conexão (src-nat")
+        add("# desativado, masquerade removido, ordem errada), os pacotes sairiam pela")
+        add("# WAN com a origem privada da LAN (192.168.x), expondo o endereçamento")
+        add("# interno. O blackhole não cobre isso porque age pelo DESTINO, que é público.")
+        add("# O srcnat só é decidido no postrouting, DEPOIS do forward: por isso a regra")
+        add("# olha conexões já estabelecidas (connection-nat-state já preenchido) e fica")
+        add("# antes do accept de estabelecidas. No pior caso só o 1º pacote escapa.")
+        add("# - respostas de portas encaminhadas (dstnat) não têm srcnat e são liberadas;")
+        add("# - tráfego para túnel IPsec (ipsec-policy=out,ipsec) não é NATeado e fica de fora;")
+        add("# - só origens privadas/CGNAT: bloco público roteado na LAN não é afetado.")
+        for rede in PRIVADOS:
+            add(f"/ip firewall address-list add list=PCC-PRIVADO address={rede}")
+        add(
+            f"/ip firewall filter add chain=forward action=accept out-interface-list={wan} "
+            f"connection-state=established,related connection-nat-state=dstnat "
+            f"comment={_q('PCC FWD anti-vazamento: respostas de dstnat')}"
+        )
+        add(
+            f"/ip firewall filter add chain=forward action=drop out-interface-list={wan} "
+            f"connection-state=established,related connection-nat-state=!srcnat "
+            f"src-address-list=PCC-PRIVADO ipsec-policy=out,none "
+            f"comment={_q('PCC FWD anti-vazamento: privado sem NAT')}"
+        )
     add("/ip firewall filter add chain=forward action=accept connection-state=established,related,untracked comment=\"PCC FWD estabelecidas\"")
     add("/ip firewall filter add chain=forward action=drop connection-state=invalid comment=\"PCC FWD inválidas\"")
     out.extend(icmp_fwd)
@@ -1002,7 +1075,7 @@ def interativo() -> Config:
         tipo_padrao = "pppoe" if "pppoe" in iface.lower() else "estatico"
         tipo = _pergunta("  Tipo (estatico/pppoe/dhcp)", tipo_padrao)
         gateway = _pergunta("  Gateway IP (vazio em PPPoE; em DHCP o script preenche)")
-        ip_teste = _pergunta("  IP de teste do Netwatch (um diferente por link, vazio = sem)")
+        ip_teste = _pergunta("  IP de teste do Netwatch (vazio = root server automático, 'nenhum' = sem)")
         ativo = _pergunta("  Ativo? (yes/no)", "yes")
         vel = _pergunta_num("  Velocidade em Mbps", "100")
         dist_main = _pergunta_num("  Distância na tabela main", str(i), int)

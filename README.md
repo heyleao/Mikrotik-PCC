@@ -53,7 +53,7 @@ Veja [`exemplo.json`](exemplo.json). Campos por link:
 | `nome` | sim | nome da tabela/marca, sem espaços |
 | `iface` | sim | interface WAN (ex.: `ether2`, `pppoe-out1`) |
 | `gateway` | não | IP do gateway; vazio usa a própria interface (PPPoE/LTE) |
-| `ip_teste` | não | host do Netwatch, **um diferente por link** |
+| `ip_teste` | não | host do Netwatch, **um diferente por link**. Vazio = um root server automático; `"nenhum"` = sem Netwatch |
 | `velocidade` | sim | Mbps (aceita decimais) |
 | `ativo` | não | `true`/`"yes"` (padrão) |
 | `dist_link`, `dist_main` | não | distâncias na tabela do link e na main |
@@ -87,7 +87,10 @@ o custo do masquerade:
   lease, desativa as rotas e a regra. Se o gateway não for informado, as rotas
   nascem desativadas e só sobem com o primeiro lease.
 
-O masquerade continua como rede de segurança abaixo das regras de src-nat.
+O masquerade continua como rede de segurança abaixo das regras de src-nat:
+se o src-nat estiver desativado, o pacote ainda sai com o IP público em vez
+do IP privado da LAN. Todas as regras de srcnat levam `ipsec-policy=out,none`,
+para não NATear o tráfego que segue por um túnel IPsec.
 
 **Não precisa de scheduler.** Os dois são ganchos por evento do RouterOS e
 ficam gravados na própria configuração: o `on-up`/`on-down` dentro do perfil
@@ -140,6 +143,17 @@ necessário e bloqueia o resto.
   bancos usam CDN e muitos subdomínios, e o FQDN não pega tudo; inclua blocos
   de IP quando precisar. A regra de mangle `PCC destinos fixos via <link>` pode
   ser ligada/desligada no roteador (`"ativo": false` gera desligada).
+- **Anti-vazamento** (`anti_vazamento: true`, padrão): descarta pacotes com
+  origem privada/CGNAT saindo pela WAN em conexões que não passaram por
+  srcnat. **Por que existe:** se o src-nat estiver desativado ou o masquerade
+  tiver sido removido ou ficado fora de ordem, o tráfego sairia com o IP
+  privado da LAN e exporia o endereçamento interno. Os blackholes não cobrem
+  isso, porque agem pelo destino (que é público). Como o srcnat só é decidido
+  no postrouting, depois do forward, a regra olha conexões já estabelecidas e
+  fica antes do accept de estabelecidas; no pior caso só o primeiro pacote
+  escapa. Respostas de portas encaminhadas (dstnat) e tráfego para túnel IPsec
+  ficam de fora. O masquerade de reserva continua: um evita o vazamento, o
+  outro descarta se mesmo assim acontecer.
 - Sem FastTrack, porque ele pula o mangle e quebra o PCC.
 
 ## Perfil leve e uso de CPU
@@ -177,7 +191,12 @@ os comandos `add` entram no fim de cada chain.
 - Rota default em cada tabela e na main, e **failover**: cada tabela tem os
   outros links com distância maior, para o tráfego de um link caído não ser
   descartado.
-- Netwatch com rota /32 do IP de teste na **main** (que é a tabela usada pelo
+- Netwatch testando, por padrão, os **root servers** (a.root-servers.net
+  198.41.0.4, b 170.247.170.2, c 192.33.4.12 …), um diferente por link, em vez
+  de resolvedores públicos como 8.8.8.8 ou 1.1.1.1. São anycast, operados por
+  12 organizações diferentes e não dependem de um único provedor.
+  `"netwatch_root": false` desliga a atribuição automática.
+- Rota /32 do IP de teste na **main** (que é a tabela usada pelo
   Netwatch) e um blackhole de reserva, para o teste não sair por outro link.
   Ao cair, o Netwatch desativa todas as rotas com `comment=<nome do link>`.
 
