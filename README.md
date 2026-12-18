@@ -88,6 +88,14 @@ o custo do masquerade:
 
 O masquerade continua como rede de segurança abaixo das regras de src-nat.
 
+**Não precisa de scheduler.** Os dois são ganchos por evento do RouterOS e
+ficam gravados na própria configuração: o `on-up`/`on-down` dentro do perfil
+PPP (`/ppp profile`) e o script dentro do `/ip dhcp-client`. O `on-up` roda a
+cada conexão PPPoE (inclusive após reboot, queda ou troca de IP, que no PPPoE
+sempre vem com uma nova sessão). O script do DHCP roda quando o lease é obtido,
+renovado com mudança ou perdido. Ao pegar o lease de novo, ele reativa as
+rotas do link.
+
 ## Firewall padrão (opcional)
 
 Ative com `"firewall": {...}` no JSON ou `--firewall`. Política: libera o
@@ -100,7 +108,11 @@ necessário e bloqueia o resto.
 - **INPUT**: estabelecidas, ICMP limitado, tudo da LAN e da WAN só as portas
   de `portas_router` (com `origem` opcional = address-list). Resto: drop.
 - **FORWARD**: estabelecidas, LAN → WAN, entre redes da LAN (`lan_para_lan`),
-  portas encaminhadas (`encaminhamentos`, gera o dst-nat). Resto: drop.
+  portas encaminhadas e o resto em drop.
+- **DST-NAT** (desligado por padrão): com `"dstnat_ativo": true`, cada item de
+  `encaminhamentos` (`proto`, `porta`, `para`, `para_porta`, `link` opcional)
+  gera o dst-nat e a regra de forward que o libera. Sem isso, nada de dst-nat
+  é gerado.
 - **Blackholes** (`blackholes: true`, padrão): rotas `blackhole distance=254`
   na main para as redes não roteáveis (RFC 1918, 100.64.0.0/10, 0.0.0.0/8,
   127.0.0.0/8, 169.254.0.0/16, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24,

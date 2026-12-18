@@ -250,6 +250,7 @@ FIREWALL_PADRAO = {
     "lan_para_lan": True,            # libera tráfego entre VLANs/redes da LAN
     "blackholes": True,              # blackhole distance=254 para redes não roteáveis
     "portas_router": [],             # [{"proto": "udp", "porta": "51820", "comentario": "WireGuard", "origem": "lista"}]
+    "dstnat_ativo": False,           # True para gerar os encaminhamentos abaixo
     "encaminhamentos": [],
     # Sites que validam o IP de origem (bancos, gov): saem sempre por um link.
     # A lista é um ponto de partida: revise e complete com os seus.
@@ -650,7 +651,8 @@ def _scripts_dinamicos(cfg: Config) -> list[str]:
 
     if pppoe:
         out.append("# --- PPPoE: src-nat automático com o IP recebido ---")
-        out.append("# O perfil roda on-up/on-down e atualiza a regra 'PCC SNAT <link>'.")
+        out.append("# Fica gravado no perfil PPP. O RouterOS roda on-up a cada conexão (novo IP)")
+        out.append("# e on-down ao cair: é por evento, não precisa de script nem scheduler.")
         for l in pppoe:
             regra = f'[find comment="PCC SNAT {l.nome}"]'
             up = f'/ip firewall nat set {regra} to-addresses=$"local-address" disabled=no'
@@ -665,16 +667,17 @@ def _scripts_dinamicos(cfg: Config) -> list[str]:
 
     if dhcp:
         out.append("# --- DHCP: gateway das rotas e src-nat atualizados pelo dhcp-client ---")
+        out.append("# Fica gravado no dhcp-client. O RouterOS roda o script ao pegar, renovar")
+        out.append("# com mudança ou perder o lease: é por evento, não precisa de scheduler.")
         out.append("# add-default-route=no porque as rotas são as do PCC (comment=<link>).")
         for l in dhcp:
             linhas = [
                 ":if ($bound=1) do={",
-                f'/ip route set [find comment="{l.nome}"] gateway=$"gateway-address"',
+                # Reativa sempre: se o lease caiu e voltou antes do Netwatch
+                # perceber, ninguém mais religaria as rotas.
+                f'/ip route set [find comment="{l.nome}"] gateway=$"gateway-address" disabled=no',
                 f'/ip route set [find comment="TESTE {l.nome}"] gateway=$"gateway-address" disabled=no',
             ]
-            if l.rota_pendente and not l.ip_teste:
-                # Com IP de teste quem reativa as rotas é o Netwatch.
-                linhas.append(f'/ip route set [find comment="{l.nome}"] disabled=no')
             if snat and not l.ip_wan:
                 linhas.append(
                     f'/ip firewall nat set [find comment="PCC SNAT {l.nome}"] '
@@ -829,7 +832,7 @@ def _firewall(cfg: Config) -> list[str]:
     add(f"/ip firewall filter add chain=input action=drop comment=\"PCC IN bloqueia o resto\"")
     add("")
 
-    encaminhamentos = fw.get("encaminhamentos", [])
+    encaminhamentos = fw.get("encaminhamentos", []) if fw.get("dstnat_ativo") else []
     if encaminhamentos:
         add("# --- DSTNAT: encaminhamento de portas ---")
         for r in encaminhamentos:
@@ -862,10 +865,11 @@ def _firewall(cfg: Config) -> list[str]:
             f"/ip firewall filter add chain=forward action=accept in-interface-list={lan} "
             f"out-interface-list={lan} comment=\"PCC FWD entre redes da LAN\""
         )
-    add(
-        f"/ip firewall filter add chain=forward action=accept connection-nat-state=dstnat "
-        f"in-interface-list={wan} comment=\"PCC FWD portas encaminhadas\""
-    )
+    if encaminhamentos:
+        add(
+            f"/ip firewall filter add chain=forward action=accept connection-nat-state=dstnat "
+            f"in-interface-list={wan} comment=\"PCC FWD portas encaminhadas\""
+        )
     add(f"/ip firewall filter add chain=forward action=drop comment=\"PCC FWD bloqueia o resto\"")
     add("")
     return out

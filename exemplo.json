@@ -49,6 +49,12 @@
         "comentario": "WireGuard"
       }
     ],
+    "destinos_fixos": {
+      "ativo": true,
+      "link": "LINK1",
+      "lista": null
+    },
+    "dstnat_ativo": false,
     "encaminhamentos": [
       {
         "proto": "tcp",
@@ -57,11 +63,6 @@
         "para_porta": "443",
         "comentario": "servidor web"
       }
-    ],
-    "destinos_fixos": {
-      "ativo": true,
-      "link": "LINK1",
-      "lista": null
-    }
+    ]
   }
 }
