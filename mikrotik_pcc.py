@@ -656,14 +656,24 @@ def _scripts_dinamicos(cfg: Config) -> list[str]:
         out.append("# Fica gravado no perfil PPP. O RouterOS roda on-up a cada conexão (novo IP)")
         out.append("# e on-down ao cair: é por evento, não precisa de script nem scheduler.")
         for l in pppoe:
-            regra = f'[find comment="PCC SNAT {l.nome}"]'
-            up = f'/ip firewall nat set {regra} to-addresses=$"local-address" disabled=no'
-            down = f"/ip firewall nat set {regra} disabled=yes"
             perfil = f"PCC-{l.nome}"
+            regra = f'[find comment="PCC SNAT {l.nome}"]'
             out.append(_se_nao_existe(
                 f"/ppp profile find name={perfil}",
                 f"/ppp profile add name={perfil} change-tcp-mss=yes"))
-            out.append(f"/ppp profile set [find name={perfil}] on-up={_qs(up)} on-down={_qs(down)}")
+            # Escrito com chaves: o RouterOS guarda como código, sem escapes de $.
+            # Lê o IP direto da interface (validado em hEX com RouterOS 7); o
+            # :delay cobre o instante em que o IP ainda não está em /ip address.
+            out.append(f"/ppp profile set [find name={perfil}] on-up={{")
+            out.append("  :delay 2s")
+            out.append(f'  :local a [/ip address get [find interface="{l.iface}" dynamic] address]')
+            out.append('  :local ip [:pick $a 0 [:find $a "/"]]')
+            out.append(f"  /ip firewall nat set {regra} to-addresses=$ip disabled=no")
+            out.append(f'  :log info "PCC SNAT {l.nome} -> $ip"')
+            out.append(f"}} on-down={{")
+            out.append(f"  /ip firewall nat set {regra} disabled=yes")
+            out.append(f'  :log info "PCC SNAT {l.nome} desativado"')
+            out.append("}")
             out.append(f"/interface pppoe-client set [find name={l.iface}] profile={perfil}")
         out.append("")
 

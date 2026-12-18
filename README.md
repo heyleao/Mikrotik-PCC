@@ -79,7 +79,8 @@ Com `snat_automatico: true` (padrão), links PPPoE e DHCP ganham uma regra
 o custo do masquerade:
 
 - **PPPoE**: cria o perfil `PCC-<link>` com `on-up`/`on-down` e aplica no
-  `pppoe-client`. O `on-up` coloca `$"local-address"` na regra e ativa.
+  `pppoe-client`. O `on-up` (escrito com chaves, sem escapes) espera 2 s, lê o IP
+  da própria interface em `/ip address`, grava na regra, ativa e registra no log.
 - **DHCP**: o `script` do `dhcp-client` (com `add-default-route=no`) atualiza,
   ao pegar o lease, o gateway de todas as rotas do link com
   `$"gateway-address"` e a regra de src-nat com `$"lease-address"`. Ao perder o
