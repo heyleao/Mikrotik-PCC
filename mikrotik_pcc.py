@@ -226,6 +226,7 @@ FIREWALL_PADRAO = {
     "bloquear_privados_wan": False,  # True só se nenhuma WAN usa IP privado/CGNAT
     "icmp": True,
     "lan_para_lan": True,            # libera tráfego entre VLANs/redes da LAN
+    "blackholes": True,              # blackhole distance=254 para redes não roteáveis
     "portas_router": [],             # [{"proto": "udp", "porta": "51820", "comentario": "WireGuard", "origem": "lista"}]
     "encaminhamentos": [],           # [{"proto": "tcp", "porta": "8080", "para": "192.168.10.5", "para_porta": "80", "link": "LINK1"}]
 }
@@ -374,10 +375,11 @@ def gerar_script(cfg: Config) -> str:
         add(f"/routing table add disabled=no fib name={l.nome}")
     add("")
 
-    if cfg.redes_locais:
-        add("# --- Redes locais (não entram no balanceamento) ---")
-        for rede in cfg.redes_locais:
-            add(f"/ip firewall address-list add list=PCC-LOCAL address={rede}")
+    excluir = _redes_fora_do_pcc(cfg)
+    if excluir:
+        add("# --- Redes locais/não roteáveis (não entram no balanceamento) ---")
+        for rede, coment in excluir:
+            add(f"/ip firewall address-list add list=PCC-LOCAL address={rede} comment={_q(coment)}")
         add("")
 
     add("# --- Mangle: conexões que entram por cada WAN voltam pela mesma WAN ---")
@@ -392,7 +394,7 @@ def gerar_script(cfg: Config) -> str:
     add("")
 
     add(f"# --- Mangle: PCC da LAN ({total} buckets, classificador {cfg.classificador}) ---")
-    local = " dst-address-list=!PCC-LOCAL" if cfg.redes_locais else ""
+    local = " dst-address-list=!PCC-LOCAL" if excluir else ""
     offset = 0
     for l in ativos:
         for b in range(l.buckets):
@@ -531,6 +533,26 @@ def gerar_script(cfg: Config) -> str:
     return "\n".join(out) + "\n"
 
 
+def _usa_blackholes(cfg: Config) -> bool:
+    return bool(cfg.firewall and cfg.firewall.get("blackholes", True))
+
+
+def _redes_fora_do_pcc(cfg: Config) -> list[tuple[str, str]]:
+    """Redes locais do usuário + não roteáveis (quando há blackholes), sem
+    repetir nem incluir uma rede já coberta por outra da lista."""
+    candidatas = [(r, "rede local") for r in cfg.redes_locais]
+    if _usa_blackholes(cfg):
+        candidatas += [(r, "não roteável: " + c) for r, c in NAO_ROTEAVEIS]
+    redes = []
+    for r, c in candidatas:
+        net = ipaddress.ip_network(r, strict=False)
+        if any(net.subnet_of(n) for n, _ in redes if n.version == net.version):
+            continue
+        redes = [(n, cc) for n, cc in redes if not (n.version == net.version and n.subnet_of(net))]
+        redes.append((net, c))
+    return [(str(n), c) for n, c in redes]
+
+
 def _scripts_dinamicos(cfg: Config) -> list[str]:
     out: list[str] = []
     snat = cfg.nat != "nenhum" and cfg.snat_automatico
@@ -591,6 +613,25 @@ BOGONS = [
     "0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "192.0.0.0/24", "192.0.2.0/24",
     "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
 ]
+# Redes que nunca devem sair pela rota default. Multicast (224/4) fica de fora
+# para não atrapalhar IGMP/PIM.
+NAO_ROTEAVEIS = [
+    ("0.0.0.0/8", "RFC 1122 'esta rede'"),
+    ("10.0.0.0/8", "RFC 1918"),
+    ("100.64.0.0/10", "RFC 6598 CGNAT"),
+    ("127.0.0.0/8", "loopback"),
+    ("169.254.0.0/16", "link-local"),
+    ("172.16.0.0/12", "RFC 1918"),
+    ("192.0.0.0/24", "IETF protocol assignments"),
+    ("192.0.2.0/24", "TEST-NET-1"),
+    ("192.88.99.0/24", "6to4 relay (obsoleto)"),
+    ("192.168.0.0/16", "RFC 1918"),
+    ("198.18.0.0/15", "benchmarking"),
+    ("198.51.100.0/24", "TEST-NET-2"),
+    ("203.0.113.0/24", "TEST-NET-3"),
+    ("240.0.0.0/4", "reservado"),
+]
+
 PRIVADOS = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"]
 
 
@@ -634,6 +675,18 @@ def _firewall(cfg: Config) -> list[str]:
         f"comment={_q('PCC RAW UDP porta 0')}"
     )
     add("")
+
+    if fw.get("blackholes", True):
+        add("# --- Blackholes para redes não roteáveis (distance=254) ---")
+        add("# Rotas conectadas, estáticas e de VPN/OSPF/BGP para esses ranges têm")
+        add("# distância menor e continuam valendo. O que não tiver rota cai aqui em")
+        add("# vez de vazar pela default para a operadora. Elas também ficam fora do PCC.")
+        for rede, coment in NAO_ROTEAVEIS:
+            add(
+                f"/ip route add dst-address={rede} blackhole distance=254 "
+                f"comment={_q('PCC blackhole ' + coment)}"
+            )
+        add("")
 
     add("# --- INPUT: o que pode falar com o roteador ---")
     add("/ip firewall filter add chain=input action=accept connection-state=established,related,untracked comment=\"PCC IN estabelecidas\"")

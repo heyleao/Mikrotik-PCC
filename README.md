@@ -101,6 +101,14 @@ necessário e bloqueia o resto.
   de `portas_router` (com `origem` opcional = address-list). Resto: drop.
 - **FORWARD**: estabelecidas, LAN → WAN, entre redes da LAN (`lan_para_lan`),
   portas encaminhadas (`encaminhamentos`, gera o dst-nat). Resto: drop.
+- **Blackholes** (`blackholes: true`, padrão): rotas `blackhole distance=254`
+  na main para as redes não roteáveis (RFC 1918, 100.64.0.0/10, 0.0.0.0/8,
+  127.0.0.0/8, 169.254.0.0/16, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24,
+  198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 240.0.0.0/4). Qualquer rota
+  real (conectada, estática, VPN, OSPF, BGP) tem distância menor e vence; o
+  que ficar sem rota por erro de config é descartado em vez de vazar pela
+  default. Essas redes também entram na `PCC-LOCAL`, então não são marcadas
+  pelo PCC. Multicast (224.0.0.0/4) fica de fora para não afetar IGMP/PIM.
 - Sem FastTrack, porque ele pula o mangle e quebra o PCC.
 
 Importe pela LAN e revise a ordem se o roteador já tiver regras (ex.: defconf):

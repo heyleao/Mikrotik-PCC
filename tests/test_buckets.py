@@ -143,6 +143,23 @@ class TestNatFirewall(unittest.TestCase):
         self.assertIn("src-address-list=Scanner", s)
         self.assertNotIn("fasttrack", s)
 
+    def test_blackholes(self):
+        from mikrotik_pcc import _firewall_cfg
+        c = self.cfg(firewall=_firewall_cfg(True), redes_locais=["192.168.10.0/24", "10.0.0.0/8"])
+        s = gerar_script(c)
+        for rede in ("10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16", "198.18.0.0/15", "240.0.0.0/4"):
+            self.assertIn(f"/ip route add dst-address={rede} blackhole distance=254", s)
+        self.assertNotIn("dst-address=224.0.0.0/4 blackhole", s)
+        # sem duplicar na lista do PCC: 192.168.10.0/24 já está dentro de 192.168.0.0/16
+        self.assertNotIn("address=192.168.10.0/24", s)
+        self.assertEqual(s.count("list=PCC-LOCAL address=10.0.0.0/8"), 1)
+        self.assertIn("dst-address-list=!PCC-LOCAL", s)
+
+    def test_blackholes_off(self):
+        from mikrotik_pcc import _firewall_cfg
+        s = gerar_script(self.cfg(firewall=_firewall_cfg({"blackholes": False})))
+        self.assertNotIn("blackhole distance=254", s)
+
     def test_firewall_invalid_port(self):
         from mikrotik_pcc import _firewall_cfg
         fw = _firewall_cfg({"portas_router": [{"proto": "icmp", "porta": "abc"}]})
