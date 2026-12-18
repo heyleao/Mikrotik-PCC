@@ -87,7 +87,10 @@ o custo do masquerade:
   lease, desativa as rotas e a regra. Se o gateway não for informado, as rotas
   nascem desativadas e só sobem com o primeiro lease.
 
-O masquerade continua como rede de segurança abaixo das regras de src-nat.
+O masquerade continua como rede de segurança abaixo das regras de src-nat:
+se o src-nat estiver desativado, o pacote ainda sai com o IP público em vez
+do IP privado da LAN. Todas as regras de srcnat levam `ipsec-policy=out,none`,
+para não NATear o tráfego que segue por um túnel IPsec.
 
 **Não precisa de scheduler.** Os dois são ganchos por evento do RouterOS e
 ficam gravados na própria configuração: o `on-up`/`on-down` dentro do perfil

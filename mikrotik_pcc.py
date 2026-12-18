@@ -541,28 +541,30 @@ def gerar_script(cfg: Config) -> str:
         add("# --- NAT ---")
         add("# As regras de src-nat precisam ficar ACIMA de qualquer masquerade que já")
         add("# exista no roteador (ex.: a da defconf), senão nunca são usadas.")
+        add("# ipsec-policy=out,none: tráfego que vai para um túnel IPsec não é NATeado.")
+        add("# O masquerade fica como reserva caso o src-nat esteja desativado.")
         for l in cfg.links:
             dis = "no" if l.ativo else "yes"
             if l.ip_wan:
                 add(
-                    f"/ip firewall nat add chain=srcnat action=src-nat out-interface={l.iface} "
+                    f"/ip firewall nat add chain=srcnat action=src-nat ipsec-policy=out,none out-interface={l.iface} "
                     f"to-addresses={l.ip_wan} disabled={dis} comment={_q('PCC SNAT ' + l.nome)}"
                 )
             elif cfg.snat_automatico and l.tipo in ("pppoe", "dhcp"):
                 # Nasce desativada; o script do PPP/DHCP preenche o IP e ativa.
                 add(
-                    f"/ip firewall nat add chain=srcnat action=src-nat out-interface={l.iface} "
+                    f"/ip firewall nat add chain=srcnat action=src-nat ipsec-policy=out,none out-interface={l.iface} "
                     f"to-addresses=0.0.0.0 disabled=yes comment={_q('PCC SNAT ' + l.nome)}"
                 )
         if cfg.nat == "lista":
             add(
-                f"/ip firewall nat add chain=srcnat action=masquerade "
+                f"/ip firewall nat add chain=srcnat action=masquerade ipsec-policy=out,none "
                 f"out-interface-list={cfg.lista_wan} comment={_q('PCC NAT ' + cfg.lista_wan)}"
             )
         else:
             for l in cfg.links:
                 add(
-                    f"/ip firewall nat add chain=srcnat action=masquerade "
+                    f"/ip firewall nat add chain=srcnat action=masquerade ipsec-policy=out,none "
                     f"out-interface={l.iface} comment={_q('PCC NAT ' + l.nome)}"
                 )
         add("")
