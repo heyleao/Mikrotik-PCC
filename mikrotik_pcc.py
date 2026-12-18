@@ -246,7 +246,9 @@ def _modo_nat(v) -> str:
 FIREWALL_PADRAO = {
     "lista_bloqueio": "Scanner",     # address-list descartada já no RAW
     "bloquear_privados_wan": False,  # True só se nenhuma WAN usa IP privado/CGNAT
-    "icmp": True,
+    "icmp": True,                    # chains icmp-raw/icmp-in/icmp-fwd
+    "icmp_limite_wan": "5,10:packet",    # echo-request da WAN para o roteador
+    "icmp_limite_raw": "50,100:packet",  # teto de ICMP da WAN antes do conntrack
     "lan_para_lan": True,            # libera tráfego entre VLANs/redes da LAN
     "blackholes": True,              # blackhole distance=254 para redes não roteáveis
     "portas_router": [],             # [{"proto": "udp", "porta": "51820", "comentario": "WireGuard", "origem": "lista"}]
@@ -724,6 +726,89 @@ def _destinos_fixos(cfg: "Config") -> dict | None:
     return d
 
 
+# ICMP necessário (o resto é descartado): respostas e erros que o TCP/PMTUD
+# precisam. Redirect (5), timestamp (13/14), router adv/sol (9/10),
+# information (15/16), address mask (17/18) etc. caem no drop.
+ICMP_ERROS = [
+    ("0:0", "echo reply"),
+    ("3:0", "net unreachable"),
+    ("3:1", "host unreachable"),
+    ("3:3", "port unreachable"),
+    ("3:4", "fragmentation needed (PMTUD)"),
+    ("3:13", "administratively prohibited"),
+    ("11:0", "TTL exceeded (traceroute)"),
+    ("12:0", "parameter problem"),
+]
+
+
+def _icmp(cfg: "Config") -> tuple[list[str], list[str], list[str]]:
+    """Devolve (raw, input, forward) com as chains de ICMP."""
+    fw = cfg.firewall
+    wan, lan = cfg.lista_wan, cfg.lan_list
+    raw, inp, fwd = [], [], []
+
+    # RAW: só ICMP vindo da WAN; descarta tipos inúteis e limita o volume
+    # antes de gastar connection tracking (ajuda o hEX durante flood).
+    raw.append(
+        f"/ip firewall raw add chain=prerouting action=jump jump-target=icmp-raw "
+        f"in-interface-list={wan} protocol=icmp comment={_q('PCC RAW ICMP da WAN')}"
+    )
+    # Respostas e erros passam sem limite (monitoramento/ping da LAN); só o
+    # echo-request vindo de fora é limitado.
+    for opt, nome in ICMP_ERROS:
+        raw.append(
+            f"/ip firewall raw add chain=icmp-raw action=accept protocol=icmp "
+            f"icmp-options={opt} comment={_q('PCC RAW ICMP ' + nome)}"
+        )
+    raw.append(
+        f"/ip firewall raw add chain=icmp-raw action=accept protocol=icmp icmp-options=8:0 "
+        f"limit={fw.get('icmp_limite_raw', '50,100:packet')} "
+        f"comment={_q('PCC RAW ICMP echo request limitado')}"
+    )
+    raw.append(
+        f"/ip firewall raw add chain=icmp-raw action=drop "
+        f"comment={_q('PCC RAW ICMP resto/excesso')}"
+    )
+
+    # INPUT: o que o roteador responde/aceita.
+    inp.append(
+        f"/ip firewall filter add chain=input action=jump jump-target=icmp-in "
+        f"protocol=icmp comment={_q('PCC IN ICMP')}"
+    )
+    for opt, nome in ICMP_ERROS:
+        inp.append(
+            f"/ip firewall filter add chain=icmp-in action=accept protocol=icmp "
+            f"icmp-options={opt} comment={_q('PCC ICMP-IN ' + nome)}"
+        )
+    inp.append(
+        f"/ip firewall filter add chain=icmp-in action=accept protocol=icmp icmp-options=8:0 "
+        f"in-interface-list={lan} comment={_q('PCC ICMP-IN ping da LAN')}"
+    )
+    inp.append(
+        f"/ip firewall filter add chain=icmp-in action=accept protocol=icmp icmp-options=8:0 "
+        f"limit={fw.get('icmp_limite_wan', '5,10:packet')} "
+        f"comment={_q('PCC ICMP-IN ping da WAN limitado')}"
+    )
+    inp.append(f"/ip firewall filter add chain=icmp-in action=drop comment={_q('PCC ICMP-IN resto')}")
+
+    # FORWARD: ping só sai da LAN; da WAN para dentro só erros/respostas.
+    fwd.append(
+        f"/ip firewall filter add chain=forward action=jump jump-target=icmp-fwd "
+        f"protocol=icmp comment={_q('PCC FWD ICMP')}"
+    )
+    for opt, nome in ICMP_ERROS:
+        fwd.append(
+            f"/ip firewall filter add chain=icmp-fwd action=accept protocol=icmp "
+            f"icmp-options={opt} comment={_q('PCC ICMP-FWD ' + nome)}"
+        )
+    fwd.append(
+        f"/ip firewall filter add chain=icmp-fwd action=accept protocol=icmp icmp-options=8:0 "
+        f"in-interface-list={lan} comment={_q('PCC ICMP-FWD ping da LAN')}"
+    )
+    fwd.append(f"/ip firewall filter add chain=icmp-fwd action=drop comment={_q('PCC ICMP-FWD resto')}")
+    return raw, inp, fwd
+
+
 BOGONS = [
     "0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "192.0.0.0/24", "192.0.2.0/24",
     "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
@@ -779,6 +864,8 @@ def _firewall(cfg: Config) -> list[str]:
         add("# ou bloco de IP). A regra de mangle 'PCC destinos fixos' liga/desliga.")
         for dest in fixo["lista"]:
             add(f"/ip firewall address-list add list=PCC-FIXO address={dest}")
+    usa_icmp = fw.get("icmp", True)
+    icmp_raw, icmp_in, icmp_fwd = _icmp(cfg) if usa_icmp else ([], [], [])
     lista = fw.get("lista_bloqueio")
     if lista:
         add(
@@ -789,6 +876,7 @@ def _firewall(cfg: Config) -> list[str]:
         f"/ip firewall raw add chain=prerouting action=drop in-interface-list={wan} "
         f"src-address-list=PCC-BOGONS comment={_q('PCC RAW bogons da WAN')}"
     )
+    out.extend(icmp_raw)
     if not leve:
         add(
             f"/ip firewall raw add chain=prerouting action=drop protocol=tcp port=0 "
@@ -815,11 +903,7 @@ def _firewall(cfg: Config) -> list[str]:
     add("# --- INPUT: o que pode falar com o roteador ---")
     add("/ip firewall filter add chain=input action=accept connection-state=established,related,untracked comment=\"PCC IN estabelecidas\"")
     add("/ip firewall filter add chain=input action=drop connection-state=invalid comment=\"PCC IN inválidas\"")
-    if fw.get("icmp", True):
-        add(
-            "/ip firewall filter add chain=input action=accept protocol=icmp "
-            "limit=50,100:packet comment=\"PCC IN ICMP limitado\""
-        )
+    out.extend(icmp_in)
     add(f"/ip firewall filter add chain=input action=accept in-interface-list={lan} comment=\"PCC IN LAN\"")
     for r in fw.get("portas_router", []):
         proto = str(r.get("proto", "tcp")).lower()
@@ -856,6 +940,7 @@ def _firewall(cfg: Config) -> list[str]:
     add("# Sem FastTrack: ele pula o mangle e quebraria o PCC.")
     add("/ip firewall filter add chain=forward action=accept connection-state=established,related,untracked comment=\"PCC FWD estabelecidas\"")
     add("/ip firewall filter add chain=forward action=drop connection-state=invalid comment=\"PCC FWD inválidas\"")
+    out.extend(icmp_fwd)
     add(
         f"/ip firewall filter add chain=forward action=accept in-interface-list={lan} "
         f"out-interface-list={wan} comment=\"PCC FWD LAN para internet\""

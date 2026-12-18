@@ -105,7 +105,17 @@ necessário e bloqueia o resto.
   a mesma que o Suricata/FastNetMon alimenta), bogons e porta 0.
   `bloquear_privados_wan: true` também descarta RFC1918/CGNAT vindos da WAN;
   deixe `false` se alguma WAN usa IP privado (ONU em modo roteador, CGNAT).
-- **INPUT**: estabelecidas, ICMP limitado, tudo da LAN e da WAN só as portas
+- **ICMP em chains próprias** (`icmp: true`): só passa o necessário, echo
+  reply, unreachable (net/host/port, frag-needed para PMTUD, admin prohibited),
+  TTL exceeded (traceroute) e parameter problem. Redirect, timestamp, router
+  advertisement, address mask etc. são descartados.
+  - `icmp-raw` (RAW, só da WAN): descarta os tipos inúteis antes do conntrack
+    e limita echo-request a `icmp_limite_raw` (padrão `50,100:packet`).
+  - `icmp-in` (input): ping da LAN livre; da WAN limitado a `icmp_limite_wan`
+    (padrão `5,10:packet`).
+  - `icmp-fwd` (forward): ping só sai da LAN; da WAN para dentro só respostas
+    e erros.
+- **INPUT**: estabelecidas, ICMP pela chain `icmp-in`, tudo da LAN e da WAN só as portas
   de `portas_router` (com `origem` opcional = address-list). Resto: drop.
 - **FORWARD**: estabelecidas, LAN → WAN, entre redes da LAN (`lan_para_lan`),
   portas encaminhadas e o resto em drop.
