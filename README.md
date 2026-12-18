@@ -57,11 +57,54 @@ Veja [`exemplo.json`](exemplo.json). Campos por link:
 | `velocidade` | sim | Mbps (aceita decimais) |
 | `ativo` | não | `true`/`"yes"` (padrão) |
 | `dist_link`, `dist_main` | não | distâncias na tabela do link e na main |
+| `tipo` | não | `estatico`, `pppoe` ou `dhcp` (detecta `pppoe` pelo nome da interface) |
+| `ip_wan` | não | IP fixo da WAN: gera `src-nat` fixo no lugar do masquerade |
 | `vrf` | não | `vrf-interface` da rota na main |
 
-Gerais: `lan_list` (interface-list da LAN, padrão `LAN`), `redes_locais`
-(redes que não entram no PCC), `nat`, `failover`, `max_buckets`, `tolerancia`,
-`classificador`.
+Gerais: `lan_list` (interface-list da LAN, padrão `LAN`), `lista_wan`
+(padrão `WAN`, criada se não existir), `redes_locais` (redes que não entram no
+PCC), `nat`, `snat_automatico`, `failover`, `firewall`, `max_buckets`,
+`tolerancia`, `classificador`.
+
+## NAT
+
+`nat` escolhe o modo (ou `--nat` na linha de comando):
+
+- `lista` (padrão): um masquerade só, `out-interface-list=WAN`.
+- `interface`: um masquerade por WAN.
+- `nenhum`: não gera NAT.
+
+Com `snat_automatico: true` (padrão), links PPPoE e DHCP ganham uma regra
+`src-nat` (`PCC SNAT <link>`) que é atualizada sozinha com o IP recebido, sem
+o custo do masquerade:
+
+- **PPPoE**: cria o perfil `PCC-<link>` com `on-up`/`on-down` e aplica no
+  `pppoe-client`. O `on-up` coloca `$"local-address"` na regra e ativa.
+- **DHCP**: o `script` do `dhcp-client` (com `add-default-route=no`) atualiza,
+  ao pegar o lease, o gateway de todas as rotas do link com
+  `$"gateway-address"` e a regra de src-nat com `$"lease-address"`. Ao perder o
+  lease, desativa as rotas e a regra. Se o gateway não for informado, as rotas
+  nascem desativadas e só sobem com o primeiro lease.
+
+O masquerade continua como rede de segurança abaixo das regras de src-nat.
+
+## Firewall padrão (opcional)
+
+Ative com `"firewall": {...}` no JSON ou `--firewall`. Política: libera o
+necessário e bloqueia o resto.
+
+- **RAW**: descarta da WAN a address-list `lista_bloqueio` (padrão `Scanner`,
+  a mesma que o Suricata/FastNetMon alimenta), bogons e porta 0.
+  `bloquear_privados_wan: true` também descarta RFC1918/CGNAT vindos da WAN;
+  deixe `false` se alguma WAN usa IP privado (ONU em modo roteador, CGNAT).
+- **INPUT**: estabelecidas, ICMP limitado, tudo da LAN e da WAN só as portas
+  de `portas_router` (com `origem` opcional = address-list). Resto: drop.
+- **FORWARD**: estabelecidas, LAN → WAN, entre redes da LAN (`lan_para_lan`),
+  portas encaminhadas (`encaminhamentos`, gera o dst-nat). Resto: drop.
+- Sem FastTrack, porque ele pula o mangle e quebra o PCC.
+
+Importe pela LAN e revise a ordem se o roteador já tiver regras (ex.: defconf):
+os comandos `add` entram no fim de cada chain.
 
 ## O que o script gera
 
@@ -83,5 +126,6 @@ Gerais: `lan_list` (interface-list da LAN, padrão `LAN`), `redes_locais`
 python3 -m unittest discover -s tests -v
 ```
 
+O script foi pensado para ser importado uma vez: importar de novo duplica regras.
 Revise o script antes de importar (`/import generated_script.rsc`),
 principalmente se o roteador já tiver regras de mangle ou NAT.

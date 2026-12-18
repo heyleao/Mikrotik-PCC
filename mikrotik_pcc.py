@@ -137,17 +137,30 @@ class Link:
     dist_main: int = 1
     velocidade: float = 100.0
     vrf: str = ""
+    tipo: str = ""             # estatico | pppoe | dhcp (vazio = detecta)
+    ip_wan: str = ""           # IP fixo da WAN, para src-nat em link estático
     buckets: int = field(default=0, compare=False)
+
+    def __post_init__(self):
+        if not self.tipo:
+            self.tipo = "pppoe" if "pppoe" in self.iface.lower() else "estatico"
+        self.tipo = self.tipo.lower()
 
     @property
     def gw(self) -> str:
+        # DHCP sem gateway conhecido: a rota nasce desativada e o script do
+        # dhcp-client coloca o gateway certo quando pegar o lease.
         return self.gateway or self.iface
+
+    @property
+    def rota_pendente(self) -> bool:
+        return self.tipo == "dhcp" and not self.gateway
 
     @property
     def check(self) -> str:
         # check-gateway=ping só faz sentido com gateway IP; em PPPoE a rota
         # já cai sozinha quando a interface cai.
-        return " check-gateway=ping" if self.gateway else ""
+        return " check-gateway=ping" if self.tipo != "pppoe" else ""
 
     @classmethod
     def from_dict(cls, d: dict) -> "Link":
@@ -164,6 +177,8 @@ class Link:
             dist_main=int(d.get("dist_main", 1)),
             velocidade=float(d.get("velocidade", 100)),
             vrf=str(d.get("vrf", "") or "").strip(),
+            tipo=str(d.get("tipo", "") or "").strip(),
+            ip_wan=str(d.get("ip_wan", "") or "").strip(),
         )
 
 
@@ -175,8 +190,11 @@ class Config:
     classificador: str = "both-addresses"
     max_buckets: int = 32
     tolerancia: float = 1.0
-    nat: bool = True
+    nat: str = "lista"           # lista | interface | nenhum
+    lista_wan: str = "WAN"
+    snat_automatico: bool = True # src-nat atualizado por script em PPPoE/DHCP
     failover: bool = True
+    firewall: dict | None = None # None = não gera firewall
 
     @classmethod
     def from_dict(cls, d: dict) -> "Config":
@@ -187,9 +205,39 @@ class Config:
             classificador=d.get("classificador", "both-addresses"),
             max_buckets=int(d.get("max_buckets", 32)),
             tolerancia=float(d.get("tolerancia", 1.0)),
-            nat=bool(d.get("nat", True)),
+            nat=_modo_nat(d.get("nat", "lista")),
+            lista_wan=d.get("lista_wan", "WAN"),
+            snat_automatico=bool(d.get("snat_automatico", True)),
             failover=bool(d.get("failover", True)),
+            firewall=_firewall_cfg(d.get("firewall")),
         )
+
+
+def _modo_nat(v) -> str:
+    if v is True:
+        return "lista"
+    if v is False or v is None:
+        return "nenhum"
+    return str(v).strip().lower()
+
+
+FIREWALL_PADRAO = {
+    "lista_bloqueio": "Scanner",     # address-list descartada já no RAW
+    "bloquear_privados_wan": False,  # True só se nenhuma WAN usa IP privado/CGNAT
+    "icmp": True,
+    "lan_para_lan": True,            # libera tráfego entre VLANs/redes da LAN
+    "portas_router": [],             # [{"proto": "udp", "porta": "51820", "comentario": "WireGuard", "origem": "lista"}]
+    "encaminhamentos": [],           # [{"proto": "tcp", "porta": "8080", "para": "192.168.10.5", "para_porta": "80", "link": "LINK1"}]
+}
+
+
+def _firewall_cfg(v):
+    if not v:
+        return None
+    cfg = dict(FIREWALL_PADRAO)
+    if isinstance(v, dict):
+        cfg.update(v)
+    return cfg
 
 
 def validar(cfg: Config) -> list[str]:
@@ -224,6 +272,32 @@ def validar(cfg: Config) -> list[str]:
             ipaddress.ip_network(rede, strict=False)
         except ValueError:
             erros.append(f"rede local inválida: {rede}")
+    for l in cfg.links:
+        if l.tipo not in ("estatico", "pppoe", "dhcp"):
+            erros.append(f"{l.nome}: tipo '{l.tipo}' inválido (estatico, pppoe ou dhcp)")
+        if l.tipo == "estatico" and not l.gateway:
+            erros.append(f"{l.nome}: link estático precisa de gateway")
+        if l.ip_wan:
+            try:
+                ipaddress.ip_address(l.ip_wan)
+            except ValueError:
+                erros.append(f"{l.nome}: ip_wan '{l.ip_wan}' não é um IP válido")
+    if cfg.nat not in ("lista", "interface", "nenhum"):
+        erros.append(f"nat '{cfg.nat}' inválido (lista, interface ou nenhum)")
+    if cfg.firewall:
+        nomes_links = {l.nome for l in cfg.links}
+        for r in cfg.firewall.get("portas_router", []) + cfg.firewall.get("encaminhamentos", []):
+            if str(r.get("proto", "tcp")).lower() not in ("tcp", "udp"):
+                erros.append(f"firewall: proto inválido em {r}")
+            if not re.match(r"^[0-9,\-]+$", str(r.get("porta", ""))):
+                erros.append(f"firewall: porta inválida em {r}")
+        for r in cfg.firewall.get("encaminhamentos", []):
+            try:
+                ipaddress.ip_address(str(r.get("para", "")))
+            except ValueError:
+                erros.append(f"firewall: encaminhamento sem IP de destino válido: {r}")
+            if r.get("link") and r["link"] not in nomes_links:
+                erros.append(f"firewall: encaminhamento para link inexistente: {r['link']}")
     if cfg.classificador not in PCC_CLASSIFIERS:
         erros.append(f"classificador inválido: {cfg.classificador}")
     if not any(l.ativo for l in cfg.links):
@@ -268,6 +342,16 @@ def resumo(cfg: Config) -> str:
 def _q(texto: str) -> str:
     """Aspas para strings RouterOS."""
     return '"' + texto.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _qs(script: str) -> str:
+    """Aspas para o corpo de um script: escapa também o $ para ele não ser
+    expandido na hora do /import, só quando o script rodar."""
+    return '"' + script.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$") + '"'
+
+
+def _se_nao_existe(find: str, add: str) -> str:
+    return f":if ([:len [{find}]] = 0) do={{{add}}}"
 
 
 def gerar_script(cfg: Config) -> str:
@@ -339,20 +423,52 @@ def gerar_script(cfg: Config) -> str:
         )
     add("")
 
-    if cfg.nat:
-        add("# --- NAT ---")
+    precisa_lista_wan = cfg.nat == "lista" or cfg.firewall
+    if precisa_lista_wan:
+        add(f"# --- Interface list {cfg.lista_wan} ---")
+        add(_se_nao_existe(f"/interface list find name={cfg.lista_wan}",
+                           f"/interface list add name={cfg.lista_wan}"))
         for l in cfg.links:
+            add(_se_nao_existe(
+                f"/interface list member find list={cfg.lista_wan} interface={l.iface}",
+                f"/interface list member add list={cfg.lista_wan} interface={l.iface}"))
+        add("")
+
+    if cfg.nat != "nenhum":
+        add("# --- NAT ---")
+        add("# As regras de src-nat precisam ficar ACIMA de qualquer masquerade que já")
+        add("# exista no roteador (ex.: a da defconf), senão nunca são usadas.")
+        for l in cfg.links:
+            dis = "no" if l.ativo else "yes"
+            if l.ip_wan:
+                add(
+                    f"/ip firewall nat add chain=srcnat action=src-nat out-interface={l.iface} "
+                    f"to-addresses={l.ip_wan} disabled={dis} comment={_q('PCC SNAT ' + l.nome)}"
+                )
+            elif cfg.snat_automatico and l.tipo in ("pppoe", "dhcp"):
+                # Nasce desativada; o script do PPP/DHCP preenche o IP e ativa.
+                add(
+                    f"/ip firewall nat add chain=srcnat action=src-nat out-interface={l.iface} "
+                    f"to-addresses=0.0.0.0 disabled=yes comment={_q('PCC SNAT ' + l.nome)}"
+                )
+        if cfg.nat == "lista":
             add(
                 f"/ip firewall nat add chain=srcnat action=masquerade "
-                f"out-interface={l.iface} comment={_q('PCC NAT ' + l.nome)}"
+                f"out-interface-list={cfg.lista_wan} comment={_q('PCC NAT ' + cfg.lista_wan)}"
             )
+        else:
+            for l in cfg.links:
+                add(
+                    f"/ip firewall nat add chain=srcnat action=masquerade "
+                    f"out-interface={l.iface} comment={_q('PCC NAT ' + l.nome)}"
+                )
         add("")
 
     add("# --- Rotas ---")
     # O comentário = nome do link marca todas as rotas que saem por ele,
     # para o Netwatch ligar/desligar tudo de uma vez.
     for l in cfg.links:
-        dis = "no" if l.ativo else "yes"
+        dis = "no" if l.ativo and not l.rota_pendente else "yes"
         vrf = f" vrf-interface={l.vrf}" if l.vrf else ""
         add(
             f"/ip route add dst-address=0.0.0.0/0 gateway={l.gw} routing-table={l.nome} "
@@ -373,7 +489,7 @@ def gerar_script(cfg: Config) -> str:
             )
             for o in outros:
                 dist += 1
-                dis = "no" if o.ativo else "yes"
+                dis = "no" if o.ativo and not o.rota_pendente else "yes"
                 add(
                     f"/ip route add dst-address=0.0.0.0/0 gateway={o.gw} "
                     f"routing-table={l.nome} distance={dist}{o.check} "
@@ -389,9 +505,10 @@ def gerar_script(cfg: Config) -> str:
         add("# por outro link quando este cair.")
         for l in testados:
             dis = "no" if l.ativo else "yes"
+            dis_rota = "no" if l.ativo and not l.rota_pendente else "yes"
             add(
                 f"/ip route add dst-address={l.ip_teste}/32 gateway={l.gw} "
-                f"routing-table=main distance=1 scope=10 disabled={dis} "
+                f"routing-table=main distance=1 scope=10 disabled={dis_rota} "
                 f"comment={_q('TESTE ' + l.nome)}"
             )
             add(
@@ -408,7 +525,174 @@ def gerar_script(cfg: Config) -> str:
             )
         add("")
 
+    out.extend(_scripts_dinamicos(cfg))
+    if cfg.firewall:
+        out.extend(_firewall(cfg))
     return "\n".join(out) + "\n"
+
+
+def _scripts_dinamicos(cfg: Config) -> list[str]:
+    out: list[str] = []
+    snat = cfg.nat != "nenhum" and cfg.snat_automatico
+    pppoe = [l for l in cfg.links if l.tipo == "pppoe" and snat and not l.ip_wan]
+    dhcp = [l for l in cfg.links if l.tipo == "dhcp"]
+    if not pppoe and not dhcp:
+        return out
+
+    if pppoe:
+        out.append("# --- PPPoE: src-nat automático com o IP recebido ---")
+        out.append("# O perfil roda on-up/on-down e atualiza a regra 'PCC SNAT <link>'.")
+        for l in pppoe:
+            regra = f'[find comment="PCC SNAT {l.nome}"]'
+            up = f'/ip firewall nat set {regra} to-addresses=$"local-address" disabled=no'
+            down = f"/ip firewall nat set {regra} disabled=yes"
+            perfil = f"PCC-{l.nome}"
+            out.append(_se_nao_existe(
+                f"/ppp profile find name={perfil}",
+                f"/ppp profile add name={perfil} change-tcp-mss=yes"))
+            out.append(f"/ppp profile set [find name={perfil}] on-up={_qs(up)} on-down={_qs(down)}")
+            out.append(f"/interface pppoe-client set [find name={l.iface}] profile={perfil}")
+        out.append("")
+
+    if dhcp:
+        out.append("# --- DHCP: gateway das rotas e src-nat atualizados pelo dhcp-client ---")
+        out.append("# add-default-route=no porque as rotas são as do PCC (comment=<link>).")
+        for l in dhcp:
+            linhas = [
+                ":if ($bound=1) do={",
+                f'/ip route set [find comment="{l.nome}"] gateway=$"gateway-address"',
+                f'/ip route set [find comment="TESTE {l.nome}"] gateway=$"gateway-address" disabled=no',
+            ]
+            if l.rota_pendente and not l.ip_teste:
+                # Com IP de teste quem reativa as rotas é o Netwatch.
+                linhas.append(f'/ip route set [find comment="{l.nome}"] disabled=no')
+            if snat and not l.ip_wan:
+                linhas.append(
+                    f'/ip firewall nat set [find comment="PCC SNAT {l.nome}"] '
+                    f'to-addresses=$"lease-address" disabled=no')
+            linhas.append("} else={")
+            if snat and not l.ip_wan:
+                linhas.append(f'/ip firewall nat set [find comment="PCC SNAT {l.nome}"] disabled=yes')
+            linhas.append(f'/ip route set [find comment="{l.nome}"] disabled=yes')
+            linhas.append("}")
+            script = "; ".join(linhas).replace("{; ", "{ ").replace("; }", " }")
+            out.append(_se_nao_existe(
+                f"/ip dhcp-client find interface={l.iface}",
+                f"/ip dhcp-client add interface={l.iface} disabled=no"))
+            out.append(
+                f"/ip dhcp-client set [find interface={l.iface}] add-default-route=no "
+                f"use-peer-dns=yes script={_qs(script)}"
+            )
+        out.append("")
+    return out
+
+
+BOGONS = [
+    "0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "192.0.0.0/24", "192.0.2.0/24",
+    "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
+]
+PRIVADOS = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"]
+
+
+def _firewall(cfg: Config) -> list[str]:
+    fw = cfg.firewall
+    wan, lan = cfg.lista_wan, cfg.lan_list
+    out: list[str] = []
+    add = out.append
+    nomes = {l.nome: l for l in cfg.links}
+
+    add("# ======================================================================")
+    add("# FIREWALL PADRÃO (bloqueia tudo que não foi liberado)")
+    add("# ATENÇÃO: importe conectado pela LAN. Acesso ao roteador pela WAN só")
+    add("# pelas portas de 'portas_router'. Regras são adicionadas no FIM de cada")
+    add("# chain: revise a ordem se o roteador já tiver firewall (ex.: defconf).")
+    add("# ======================================================================")
+    add("")
+
+    add("# --- RAW: descarta cedo, sem gastar connection tracking ---")
+    for rede in BOGONS:
+        add(f"/ip firewall address-list add list=PCC-BOGONS address={rede} comment=bogon")
+    if fw.get("bloquear_privados_wan"):
+        for rede in PRIVADOS:
+            add(f"/ip firewall address-list add list=PCC-BOGONS address={rede} comment=privado")
+    lista = fw.get("lista_bloqueio")
+    if lista:
+        add(
+            f"/ip firewall raw add chain=prerouting action=drop in-interface-list={wan} "
+            f"src-address-list={lista} comment={_q('PCC RAW lista ' + lista)}"
+        )
+    add(
+        f"/ip firewall raw add chain=prerouting action=drop in-interface-list={wan} "
+        f"src-address-list=PCC-BOGONS comment={_q('PCC RAW bogons da WAN')}"
+    )
+    add(
+        f"/ip firewall raw add chain=prerouting action=drop protocol=tcp port=0 "
+        f"comment={_q('PCC RAW TCP porta 0')}"
+    )
+    add(
+        f"/ip firewall raw add chain=prerouting action=drop protocol=udp port=0 "
+        f"comment={_q('PCC RAW UDP porta 0')}"
+    )
+    add("")
+
+    add("# --- INPUT: o que pode falar com o roteador ---")
+    add("/ip firewall filter add chain=input action=accept connection-state=established,related,untracked comment=\"PCC IN estabelecidas\"")
+    add("/ip firewall filter add chain=input action=drop connection-state=invalid comment=\"PCC IN inválidas\"")
+    if fw.get("icmp", True):
+        add(
+            "/ip firewall filter add chain=input action=accept protocol=icmp "
+            "limit=50,100:packet comment=\"PCC IN ICMP limitado\""
+        )
+    add(f"/ip firewall filter add chain=input action=accept in-interface-list={lan} comment=\"PCC IN LAN\"")
+    for r in fw.get("portas_router", []):
+        proto = str(r.get("proto", "tcp")).lower()
+        origem = f" src-address-list={r['origem']}" if r.get("origem") else ""
+        coment = r.get("comentario") or f"{proto}/{r['porta']}"
+        add(
+            f"/ip firewall filter add chain=input action=accept in-interface-list={wan} "
+            f"protocol={proto} dst-port={r['porta']}{origem} comment={_q('PCC IN ' + coment)}"
+        )
+    add(f"/ip firewall filter add chain=input action=drop comment=\"PCC IN bloqueia o resto\"")
+    add("")
+
+    encaminhamentos = fw.get("encaminhamentos", [])
+    if encaminhamentos:
+        add("# --- DSTNAT: encaminhamento de portas ---")
+        for r in encaminhamentos:
+            proto = str(r.get("proto", "tcp")).lower()
+            entrada = (
+                f"in-interface={nomes[r['link']].iface}" if r.get("link")
+                else f"in-interface-list={wan}"
+            )
+            para_porta = f" to-ports={r['para_porta']}" if r.get("para_porta") else ""
+            coment = r.get("comentario") or f"{proto}/{r['porta']} para {r['para']}"
+            add(
+                f"/ip firewall nat add chain=dstnat action=dst-nat {entrada} protocol={proto} "
+                f"dst-port={r['porta']} to-addresses={r['para']}{para_porta} "
+                f"comment={_q('PCC DSTNAT ' + coment)}"
+            )
+        add("")
+
+    add("# --- FORWARD: o firewall do tráfego que passa pelo roteador ---")
+    add("# Sem FastTrack: ele pula o mangle e quebraria o PCC.")
+    add("/ip firewall filter add chain=forward action=accept connection-state=established,related,untracked comment=\"PCC FWD estabelecidas\"")
+    add("/ip firewall filter add chain=forward action=drop connection-state=invalid comment=\"PCC FWD inválidas\"")
+    add(
+        f"/ip firewall filter add chain=forward action=accept in-interface-list={lan} "
+        f"out-interface-list={wan} comment=\"PCC FWD LAN para internet\""
+    )
+    if fw.get("lan_para_lan", True):
+        add(
+            f"/ip firewall filter add chain=forward action=accept in-interface-list={lan} "
+            f"out-interface-list={lan} comment=\"PCC FWD entre redes da LAN\""
+        )
+    add(
+        f"/ip firewall filter add chain=forward action=accept connection-nat-state=dstnat "
+        f"in-interface-list={wan} comment=\"PCC FWD portas encaminhadas\""
+    )
+    add(f"/ip firewall filter add chain=forward action=drop comment=\"PCC FWD bloqueia o resto\"")
+    add("")
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -440,19 +724,25 @@ def interativo() -> Config:
         print(f"\nLink {i}:")
         nome = _pergunta("  Nome (sem espaços)", f"LINK{i}")
         iface = _pergunta("  Interface ou PPPoE", f"ether{i}")
-        gateway = _pergunta("  Gateway IP (vazio para PPPoE/usar a interface)")
+        tipo_padrao = "pppoe" if "pppoe" in iface.lower() else "estatico"
+        tipo = _pergunta("  Tipo (estatico/pppoe/dhcp)", tipo_padrao)
+        gateway = _pergunta("  Gateway IP (vazio em PPPoE; em DHCP o script preenche)")
         ip_teste = _pergunta("  IP de teste do Netwatch (um diferente por link, vazio = sem)")
         ativo = _pergunta("  Ativo? (yes/no)", "yes")
         vel = _pergunta_num("  Velocidade em Mbps", "100")
         dist_main = _pergunta_num("  Distância na tabela main", str(i), int)
         links.append(Link.from_dict(dict(
-            nome=nome, iface=iface, gateway=gateway, ip_teste=ip_teste,
+            nome=nome, iface=iface, tipo=tipo, gateway=gateway, ip_teste=ip_teste,
             ativo=ativo, velocidade=vel, dist_main=dist_main,
         )))
     redes = _pergunta("\nRedes locais a excluir do PCC, separadas por vírgula (opcional)")
+    nat = _pergunta("NAT por lista de interfaces, por interface ou nenhum (lista/interface/nenhum)", "lista")
+    fw = _pergunta("Gerar firewall padrão (RAW, input e forward)? (yes/no)", "no")
     return Config(
         links=links,
         redes_locais=[r.strip() for r in redes.split(",") if r.strip()],
+        nat=_modo_nat(nat),
+        firewall=_firewall_cfg(fw.lower() in ("yes", "y", "sim", "s")),
     )
 
 
@@ -465,6 +755,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--max-buckets", type=int, help="máximo de buckets (padrão 32)")
     p.add_argument("--tolerancia", type=float, help="erro aceitável por link, em pontos percentuais (padrão 1.0)")
     p.add_argument("--classificador", choices=PCC_CLASSIFIERS, help="classificador do PCC (padrão both-addresses)")
+    p.add_argument("--nat", choices=("lista", "interface", "nenhum"), help="modo do NAT (padrão lista)")
+    p.add_argument("--firewall", action="store_true", help="gera o firewall padrão mesmo sem 'firewall' no JSON")
     a = p.parse_args(argv)
 
     if a.calc:
@@ -482,6 +774,10 @@ def main(argv: list[str] | None = None) -> int:
         cfg.tolerancia = a.tolerancia
     if a.classificador:
         cfg.classificador = a.classificador
+    if a.nat:
+        cfg.nat = a.nat
+    if a.firewall and not cfg.firewall:
+        cfg.firewall = _firewall_cfg(True)
 
     erros = validar(cfg)
     if erros:

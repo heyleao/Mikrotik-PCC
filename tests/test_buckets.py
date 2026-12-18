@@ -92,5 +92,62 @@ class TestScript(unittest.TestCase):
         self.assertTrue(any("LINK 1" in e for e in erros))
 
 
+class TestNatFirewall(unittest.TestCase):
+    def cfg(self, **kw):
+        links = [
+            Link("LINK1", "ether2", "192.168.18.1", "8.8.8.8", velocidade=700),
+            Link("LINK2", "pppoe-out1", "", "1.1.1.1", velocidade=600),
+            Link("LINK3", "ether4", "", "9.9.9.9", velocidade=50, tipo="dhcp"),
+        ]
+        return Config(links=links, **kw)
+
+    def test_pppoe_detected(self):
+        self.assertEqual(Link("X", "pppoe-out2").tipo, "pppoe")
+
+    def test_nat_lista(self):
+        s = gerar_script(self.cfg())
+        self.assertIn("action=masquerade out-interface-list=WAN", s)
+        self.assertNotIn("action=masquerade out-interface=ether2", s)
+
+    def test_nat_interface(self):
+        s = gerar_script(self.cfg(nat="interface"))
+        self.assertIn("action=masquerade out-interface=ether2", s)
+        self.assertNotIn("out-interface-list=WAN", s)
+
+    def test_pppoe_snat_script_escapes_dollar(self):
+        s = gerar_script(self.cfg())
+        self.assertIn('to-addresses=\\$\\"local-address\\"', s)
+        self.assertIn("profile=PCC-LINK2", s)
+
+    def test_dhcp_script(self):
+        s = gerar_script(self.cfg())
+        self.assertIn("add-default-route=no", s)
+        self.assertIn('gateway=\\$\\"gateway-address\\"', s)
+        self.assertIn('to-addresses=\\$\\"lease-address\\"', s)
+        # rota sem gateway conhecido nasce desativada
+        self.assertIn("gateway=ether4 routing-table=LINK3 distance=1 check-gateway=ping disabled=yes", s)
+
+    def test_static_needs_gateway(self):
+        c = self.cfg()
+        c.links[0].gateway = ""
+        self.assertTrue(any("gateway" in e for e in validar(c)))
+
+    def test_firewall(self):
+        from mikrotik_pcc import _firewall_cfg
+        fw = _firewall_cfg({"portas_router": [{"proto": "udp", "porta": "51820"}],
+                            "encaminhamentos": [{"proto": "tcp", "porta": "80", "para": "192.168.1.5", "link": "LINK1"}]})
+        s = gerar_script(self.cfg(firewall=fw))
+        self.assertIn("chain=input action=accept in-interface-list=WAN protocol=udp dst-port=51820", s)
+        self.assertIn("in-interface=ether2 protocol=tcp dst-port=80 to-addresses=192.168.1.5", s)
+        self.assertIn('chain=forward action=drop comment="PCC FWD bloqueia o resto"', s)
+        self.assertIn("src-address-list=Scanner", s)
+        self.assertNotIn("fasttrack", s)
+
+    def test_firewall_invalid_port(self):
+        from mikrotik_pcc import _firewall_cfg
+        fw = _firewall_cfg({"portas_router": [{"proto": "icmp", "porta": "abc"}]})
+        self.assertEqual(len(validar(self.cfg(firewall=fw))), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
