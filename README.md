@@ -128,12 +128,6 @@ os comandos `add` entram no fim de cada chain.
   Netwatch) e um blackhole de reserva, para o teste não sair por outro link.
   Ao cair, o Netwatch desativa todas as rotas com `comment=<nome do link>`.
 
-## Testes
-
-```bash
-python3 -m unittest discover -s tests -v
-```
-
 O script foi pensado para ser importado uma vez: importar de novo duplica regras.
 Revise o script antes de importar (`/import generated_script.rsc`),
 principalmente se o roteador já tiver regras de mangle ou NAT.
